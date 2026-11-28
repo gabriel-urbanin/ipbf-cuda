@@ -1,0 +1,34 @@
+# build
+bin/
+*.o
+*.ptx
+*.cubin
+*.fatbin
+
+# ambiente Python
+.venv/
+__pycache__/
+
+# dados (grandes / regeneráveis) — mantém só a estrutura das pastas
+data/**
+!data/**/
+!data/**/.gitkeep
+
+# profiling / saídas temporárias
+*.nvvp
+*.nvprof
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+core*
+
+# editores / sistema
+.vscode/
+*.swp
+.DS_Store
+Zone.Identifier
+*:Zone.Identifier
+
+# Claude Code (preferências pessoais)
+CLAUDE.local.md
+.claude/settings.local.json
