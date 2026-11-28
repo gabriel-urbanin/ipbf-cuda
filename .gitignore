@@ -17,17 +17,23 @@ data/**
 # profiling / temporary outputs
 *.nvvp
 *.nvprof
-*.ncu-rep
-*.nsys-rep
-*.sqlite
 core*
 
 # editors / OS
 .vscode/
 *.swp
 .DS_Store
-Zone.Identifier
 *:Zone.Identifier
+
+# LaTeX build outputs
+latex/*.aux
+latex/*.log
+latex/*.out
+latex/*.toc
+latex/*.fls
+latex/*.fdb_latexmk
+latex/*.synctex.gz
+latex/*.pdf
 
 # Claude Code (personal preferences)
 CLAUDE.local.md

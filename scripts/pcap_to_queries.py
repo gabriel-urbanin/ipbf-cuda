@@ -8,6 +8,10 @@ CAIDA anonymized traces are link-level captures without an Ethernet header
 Usage:
     python scripts/pcap_to_queries.py data/caida/equinix-*.pcap.gz -o data/processed/queries.bin
     python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
+    python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_random.bin
+
+--synthetic draws IPs inside the prefixes (every query has a route); --random draws
+uniform 32-bit IPs (mostly "no route"). Both use seed 42.
 """
 import argparse
 import gzip
@@ -67,20 +71,25 @@ def main():
     ap.add_argument("pcaps", nargs="*")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--limit", type=int, help="max packets per file")
-    ap.add_argument("--synthetic", type=int, metavar="N")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--synthetic", type=int, metavar="N", help="N IPs inside the prefixes")
+    mode.add_argument("--random", type=int, metavar="N", help="N uniform 32-bit IPs")
     ap.add_argument("--prefixes")
     a = ap.parse_args()
 
-    if a.synthetic:
+    if (a.synthetic or a.random) and a.pcaps:
+        sys.exit("give pcap files or a generator option, not both")
+    if a.random:
+        arr = np.random.default_rng(42).integers(0, 2**32, size=a.random, dtype=np.uint32).astype("<u4")
+    elif a.synthetic:
         if not a.prefixes:
             sys.exit("--synthetic requires --prefixes")
-        gen = synthetic(a.synthetic, a.prefixes)
+        arr = np.fromiter(synthetic(a.synthetic, a.prefixes), dtype="<u4")
     else:
         if not a.pcaps:
-            sys.exit("give pcap files or --synthetic")
-        gen = (ip for p in a.pcaps for ip in ips_from_pcap(p, a.limit))
+            sys.exit("give pcap files, --synthetic or --random")
+        arr = np.fromiter((ip for p in a.pcaps for ip in ips_from_pcap(p, a.limit)), dtype="<u4")
 
-    arr = np.fromiter(gen, dtype="<u4")
     arr.tofile(a.out)
     print(f"{arr.size} IPs written to {a.out} ({arr.nbytes / 2**20:.1f} MiB)")
 

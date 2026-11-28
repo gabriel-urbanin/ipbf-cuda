@@ -50,9 +50,9 @@ fi
 info "Installing base packages (compilers, build tools, utilities)..."
 sudo apt-get update
 sudo apt-get install -y \
-    build-essential gcc-14 g++-14 cmake ninja-build pkg-config git wget curl ca-certificates \
+    build-essential gcc-14 g++-14 git wget curl ca-certificates \
     gdb valgrind time htop unzip bzip2 xz-utils \
-    libpcap-dev tcpdump \
+    tcpdump \
     bgpdump \
     python3 python3-pip python3-venv
 ok "Base packages installed."

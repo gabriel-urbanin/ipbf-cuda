@@ -7,6 +7,11 @@
 #include <string>
 #include <vector>
 
+// Output value for a query with no matching prefix (decision D6). ASN 4294967295
+// is reserved (RFC 7300) and never a real origin; 0 is not safe because
+// extract_prefixes.sh emits origin 0 when the AS path is empty.
+constexpr uint32_t NO_ROUTE = 0xFFFFFFFFu;
+
 struct Prefix {
     uint32_t addr;     // network address, host byte order
     uint8_t  len;      // 0..32

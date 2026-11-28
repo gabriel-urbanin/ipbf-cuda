@@ -39,12 +39,12 @@ source ~/.bashrc
 ```
 
 The script:
-- checks that the GPU is visible in WSL (`nvidia-smi`) and that the driver is in the right range (576–589, i.e. the R580 branch);
-- installs compilers (including GCC 14, required by CUDA 12.9), CMake, gdb, `bgpdump` (reads RouteViews RIBs) and `libpcap` (reads traces);
+- checks that the GPU is visible in WSL (`nvidia-smi`) and that the driver is in the right range (576–589, i.e. the R575/R580 branches);
+- installs compilers (including GCC 14, required by CUDA 12.9), gdb and `bgpdump` (reads RouteViews RIBs);
 - installs **`cuda-toolkit-12-9`** from NVIDIA's WSL repository and pins it with `apt-mark hold`;
 - patches the CUDA headers when glibc is 2.41 or newer (`scripts/patch_cuda_glibc.sh`);
 - configures `PATH` and `LD_LIBRARY_PATH`;
-- creates a Python venv (`numpy`, `pandas`, `matplotlib`, `dpkt`, `mmh3`);
+- creates a Python venv from `requirements.txt` (`numpy`, `pandas`, `matplotlib`, `dpkt`, `tqdm`);
 - builds and runs `src/check_gpu.cu`. The output should show `Compute capability : 6.1` and `CUDA environment OK.`
 
 It is safe to re-run the script at any time (for example after an interrupted install).
@@ -53,7 +53,7 @@ It is safe to re-run the script at any time (for example after an interrupted in
 
 ### RouteViews (filter contents)
 ```bash
-scripts/download_routeviews.sh 2026.11 20261101 0000     # ~100 MB .bz2
+scripts/download_routeviews.sh 2026.11 20261101 0000     # ~80 MB .bz2
 scripts/extract_prefixes.sh data/routeviews/rib.20261101.0000.bz2
 # -> data/processed/prefixes.txt  ("a.b.c.d/len ASN"), ~1 million IPv4 prefixes
 ```
@@ -68,6 +68,10 @@ python scripts/pcap_to_queries.py data/caida/*.pcap.gz -o data/processed/queries
 Until access is granted, generate a synthetic workload from the prefixes themselves:
 ```bash
 python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
+```
+Synthetic queries always have a route. To exercise the "no route" path, also generate uniform random IPs (seed 42):
+```bash
+python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_random.bin
 ```
 
 ## 4. Build and run
@@ -87,7 +91,7 @@ The skeleton in `src/main.cu` already loads the data, allocates GPU memory and t
 Nsight Compute **does not support the GTX 1050 Ti** in any current version, and under WSL no NVIDIA profiler can read Pascal hardware counters. The plan (see `docs/PROPOSAL.md`, section 5):
 
 - **Level 1, every experiment (WSL):** `cudaEvent` timing, throughput, effective bandwidth, occupancy API, FP rate. Works out of the box.
-- **Level 2, hardware metrics (native Windows):** `nvprof`, launched **from WSL** by `scripts/win_profile.sh`, so Claude Code (running in WSL) can collect metrics without you switching to Windows.
+- **Level 2, native Windows:** `nvprof`, launched **from WSL** by `scripts/win_profile.sh`. On driver 582.78 only tracing works (`METRICS=trace`); hardware metrics fail. Status and the counter-free substitutes are in [`docs/MEASUREMENT.md`](docs/MEASUREMENT.md).
 
 ### 5.1 One-time Windows setup for `nvprof`
 
@@ -97,7 +101,7 @@ Nsight Compute **does not support the GTX 1050 Ti** in any current version, and 
 4. **Test from WSL:**
    ```bash
    cmd.exe /c ver                                            # WSL -> Windows interop works
-   SRC=src/check_gpu.cu scripts/win_profile.sh smoke         # builds the SAXPY check and profiles it
+   METRICS=trace SRC=src/check_gpu.cu scripts/win_profile.sh smoke   # builds the SAXPY check and traces it
    head results/nvprof_smoke.csv
    ```
 
@@ -136,12 +140,16 @@ docs/ipBF.md             base algorithm (ipBF paper), errata and implementation 
 docs/MEASUREMENT.md      tool status, experiments E1–E9, software counters, CSV schema
 docs/ref/                original paper PDF (not versioned)
 setup_wsl_cuda.sh        full WSL setup
-Makefile                 sm_61 build (release, debug, memcheck)
+requirements.txt         Python packages for the data and plotting scripts
+Makefile                 sm_61 build (release, debug, memcheck, stats)
 src/check_gpu.cu         environment test (properties + bandwidth)
 src/main.cu              IP lookup skeleton
 src/io.cuh               prefix and query loaders
 src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
 scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_profile.sh (nvprof on Windows);
                          patch_cuda_glibc.sh (patches CUDA headers for glibc 2.41+)
-data/  results/          raw/processed data and experiment results
+scripts/plots/           plotting scripts (CSV -> figures)
+data/                    raw and processed data (not versioned)
+results/                 experiment CSVs
+latex/                   final report (Brazilian Portuguese, one .tex per section)
 ```

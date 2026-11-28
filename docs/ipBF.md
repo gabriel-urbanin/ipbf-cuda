@@ -50,9 +50,7 @@ The two chains are evaluated **serially**, forward first, then reverse. If `pres
 - **E5:** the paper has **no experimental evaluation** (no performance numbers to reproduce) and gives no values for x, y, z or the Murmur variant used.
 - **E6:** the hash table is described as "on-chip" but without details (key, size, collisions). For about 1 million routes it does not fit in on-chip memory. See D4.
 
-## 4. Gaps and implementation decisions
-
-<!-- The project author must confirm each decision; tick [x] once decided -->
+## 4. Implementation decisions (closed)
 
 **D1. Exact match vs. longest prefix match**
 As described, ipBF tests **membership of an exact address** and does not define LPM over CIDR prefixes. Using the RouteViews table requires choosing an adaptation:
@@ -75,10 +73,13 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D5. Correctness.**
 - [x] Ground truth from an independent exact LPM (hash per length or a trie) to count filter false positives and to guarantee the final answer (after the table) matches in 100% of cases.
 
+**D6. Output contract.**
+- [x] One `uint32_t` per query: the next hop (origin ASN), or `NO_ROUTE = 0xFFFFFFFF` (`src/io.cuh`). ASNs are 32-bit, so an `int32_t` with `-1` would overflow for ASNs ≥ 2^31. ASN 4294967295 is reserved (RFC 7300); 0 is not a safe sentinel because an empty AS path yields origin 0.
+
 ## 5. Serial vs. CUDA
 
 - **Serial (CPU):** a loop over the queries implementing sections 1 and 2 with the decisions in section 4. This is the comparison baseline.
 - **CUDA:** one thread per query, with the same hash function, parameters and memory layout. Filters and table are built on the CPU and copied to the GPU once.
 - **GPU memory:** the large filters (F1/R1, F2/R2) and the table live in global memory with random access. The 1050 Ti's L2 is only 1 MiB.
 - **Possible optimized variant** (document it as a deviation from the paper if used): F3/R3 (65,536 bits = 8 KiB) and F4/R4 (256 bits) fit **whole and exact** in shared or constant memory.
-- Metrics and measurement protocol: see `docs/PROPOSAL.md`, section 5.
+- Metrics and measurement protocol: see `docs/PROPOSAL.md`, section 5, and `docs/MEASUREMENT.md`.

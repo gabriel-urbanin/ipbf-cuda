@@ -13,11 +13,11 @@
 // TODO: build the filters and the resolution hash table from the prefixes
 
 __global__ void lookup_kernel(const uint32_t* __restrict__ ips, int n,
-                              int32_t* __restrict__ out /*, filters... */) {
+                              uint32_t* __restrict__ out /*, filters... */) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // TODO: query the filters and write the result (next hop or -1)
-    out[i] = -1;
+    // TODO: query the filters and write the result (next hop or NO_ROUTE)
+    out[i] = NO_ROUTE;
 }
 
 int main(int argc, char** argv) {
@@ -31,9 +31,9 @@ int main(int argc, char** argv) {
 
     const int n = static_cast<int>(queries.size());
     uint32_t* d_ips;
-    int32_t* d_out;
+    uint32_t* d_out;
     CUDA_CHECK(cudaMalloc(&d_ips, n * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_out, n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out, n * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemcpy(d_ips, queries.data(), n * sizeof(uint32_t), cudaMemcpyHostToDevice));
 
     const int threads = 256, blocks = (n + threads - 1) / threads;

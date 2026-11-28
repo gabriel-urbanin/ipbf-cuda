@@ -4,7 +4,7 @@ CUDA_HOME ?= /usr/local/cuda-12.9
 HOST_CXX  ?= $(shell command -v g++-14 2>/dev/null || echo g++)
 NVCC      := $(CUDA_HOME)/bin/nvcc -ccbin $(HOST_CXX)
 ARCH      := -gencode arch=compute_61,code=sm_61
-# -lineinfo maps profiler metrics back to source lines
+# -lineinfo: source lines in compute-sanitizer reports and nvprof source correlation
 NVFLAGS   := -O3 -std=c++17 $(ARCH) -lineinfo -Wno-deprecated-gpu-targets -Xcompiler -Wall,-O3
 DBGFLAGS  := -O0 -g -G -std=c++17 $(ARCH) -Wno-deprecated-gpu-targets
 
@@ -18,7 +18,7 @@ $(BIN):
 	mkdir -p $(BIN)
 
 # Environment check
-$(BIN)/check_gpu: src/check_gpu.cu | $(BIN)
+$(BIN)/check_gpu: src/check_gpu.cu src/cuda_utils.cuh | $(BIN)
 	$(NVCC) $(NVFLAGS) $< -o $@
 
 check: $(BIN)/check_gpu
