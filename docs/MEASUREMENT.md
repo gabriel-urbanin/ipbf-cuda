@@ -1,0 +1,73 @@
+# Measurement plan
+
+How every performance claim in the report is backed by data. Read this before writing benchmarks, instrumentation or plotting scripts.
+
+## 1. Tool status on this machine (GTX 1050 Ti, Pascal)
+
+| Tool | Status | Use |
+|---|---|---|
+| `cudaEvent` timing (`GpuTimer`) in WSL | ✅ works | **All reported timings** |
+| `std::chrono::steady_clock` in WSL | ✅ works | Serial (CPU) timings |
+| `compute-sanitizer` in WSL | ✅ works | Correctness (`make memcheck`) |
+| `nvprof` **trace** on Windows (`METRICS=trace scripts/win_profile.sh ...`) | ✅ works | Per-kernel and per-copy GPU time, independent cross-check of `cudaEvent` |
+| `nvprof` **metrics/events** on Windows, driver 582.78 | ❌ fails | `--query-events` lists nothing for the device, even as admin (`CUDA profiling error`). The R580 counter interface is broken for Pascal. |
+| `nvprof` metrics with an R575 driver (576.xx) | ❔ untested | Possible one-off session near the end; see README §5.3 |
+| Nsight Compute / any profiler inside WSL | ❌ unsupported | Do not try |
+
+**Consequence:** the analysis must not depend on hardware counters. Every question in §3 is answered with timing experiments and in-kernel software counters. `nvprof` metrics are a bonus if the 576.xx session works.
+
+## 2. Ground rules
+
+- **Builds:** timing uses the release build (`make`). Software counters use the instrumented build (`make stats`, `-DIPBF_STATS`). **Never report timings from the stats build or from any profiled run.**
+- **Protocol:** 1–3 warm-up runs, then **N = 30** timed repetitions. Report the **median** and the interquartile range (IQR).
+- **Correctness first:** a version is measured only after it matches the CPU reference on 100% of queries.
+- **GPU isolation:** no other GPU work during runs (no `win_profile.sh`, browser video, games). Laptop plugged in.
+- **Workloads:** every row records which one was used: `synthetic` (IPs inside prefixes), `random` (uniform 32-bit IPs, mostly misses) and, when available, `caida`.
+
+## 3. Experiments
+
+Each experiment writes `results/<experiment>.csv` (schema in §5) and has a plotting script in `scripts/plots/`.
+
+| ID | Question | Vary | Record | Expected plot |
+|---|---|---|---|---|
+| **E1** | How much faster is CUDA than serial? | version (serial, v1…v5), batch size 10^4–10^7 | time, Mlookups/s, speedup | throughput vs batch size (log x), one line per version |
+| **E2** | Is the kernel bandwidth-bound or latency-bound? | version | bytes per lookup (from the model in §4), effective GB/s | effective GB/s per version vs the **92 GB/s** SAXPY ceiling and the 112 GB/s peak |
+| **E3** | Does it matter whether the filters fit in cache? | filter dimensions (x, y, z), so the total size goes from ≪ 1 MiB to ≫ 1 MiB | total filter bytes, Mlookups/s, measured FP rate | throughput vs filter size (log x), vertical line at L2 = 1 MiB. FP rate on a second axis: the speed vs accuracy trade-off |
+| **E4** | How much do warps diverge because of early exits? | workload (synthetic / random / caida), version | `make stats` counters: exit-level histogram, average active lanes per warp at each level | stacked bars of exit levels per workload, and active lanes per level |
+| **E5** | Which block size is best, and why? | threads per block 64–1024 | Mlookups/s, theoretical occupancy (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`), registers/thread (`-Xptxas -v`) | throughput and occupancy vs block size |
+| **E6** | Where does end-to-end time go? | version (especially v5 with streams), batch size | H2D, kernel, D2H, total (cudaEvent). Cross-check with `METRICS=trace` nvprof | stacked bars per version |
+| **E7** | Is the paper's false-positive claim true? | number of inserted entries, filter dimensions | measured FP rate (filter "yes" not confirmed by the table), theoretical estimate | measured vs theoretical FP rate |
+| **E8** | Is it worth moving small filters (levels 3–4) on chip? | placement: global vs shared vs constant | Mlookups/s | bars per placement |
+| **E9** *(optional)* | Hardware confirmation | — | `nvprof` metrics from README §5 (only if the 576.xx driver works) | table that confirms or refutes the conclusions of E2–E5 |
+
+## 4. Analytic model (needed by E2)
+
+For each lookup, count the **bytes actually requested** from global memory:
+- 4 B to read the query IP + 4 B to write the result;
+- one 8-byte filter word per filter tested (up to 8; use the average from the E4 counters);
+- the hash-table probes, if the filter answered "yes" (key + value per probe).
+
+`effective GB/s = (lookups × average bytes per lookup) / kernel time`. Also report the **transaction-level** estimate: every random 8-byte read costs at least one 32-byte sector, so `sector bytes = 32 × filter reads`. The ratio between the two estimates is the expected load efficiency that `gld_efficiency` would have measured.
+
+## 5. Software counters (`-DIPBF_STATS`)
+
+All instrumentation is behind `#ifdef IPBF_STATS`, so the release kernel is unchanged. Collect per launch:
+
+- `filters_tested[1..8]`: how many lookups reached each filter (forward F1–F4, reverse R1–R4);
+- `exit_level`: histogram of where each lookup stopped (rejected at F1…F4, at R1…R4, or passed all);
+- `table_probes` and `table_hits`: hash-table probes and confirmed matches; the FP rate is `(filter passes − true matches) / filter passes`;
+- `active_lanes[level]`: at each filter level, `__popc(__activemask())` summed per warp (counted once per warp, by its first active lane), plus the number of warps that reached that level. Their ratio is the average number of active lanes, which is the divergence measure.
+
+Aggregate counts in shared memory per block, then with one `atomicAdd` per block to global memory, and print or save them at the end. These counters are the substitute for `branch_efficiency`, `warp_execution_efficiency` and `gld_transactions_per_request`.
+
+## 6. CSV schema
+
+One row per run (each timed repetition, or one aggregated row with median and IQR). Columns:
+
+```
+experiment,version,workload,batch_size,threads_per_block,filter_x,filter_y,filter_z,filter_bytes,
+rep,h2d_ms,kernel_ms,d2h_ms,total_ms,mlookups_s,eff_gbs,fp_rate,
+git_commit,driver,timestamp
+```
+
+Fields that don't apply to an experiment stay empty. `git_commit` comes from `git rev-parse --short HEAD`, and `driver` from `nvidia-smi --query-gpu=driver_version --format=csv,noheader`.

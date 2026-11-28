@@ -16,7 +16,9 @@
 #
 #  Environment overrides:
 #    WIN_DIR   Windows work folder seen from WSL (default /mnt/c/apcp-prof)
-#    METRICS   comma-separated nvprof metrics (default: list below)
+#    METRICS   comma-separated nvprof metrics (default: list below), or
+#              "trace" for a GPU time summary only (no hardware counters; works on
+#              driver 582.78, where counter collection fails on Pascal)
 #    KERNELS   kernel name filter for nvprof (default: all kernels)
 #    SRC       entry .cu file (default src/main.cu)
 #
@@ -87,8 +89,8 @@ echo [..] Building $EXE (sm_61)...
 nvcc -O3 -std=c++17 -gencode arch=compute_61,code=sm_61 -lineinfo -Wno-deprecated-gpu-targets ^
      -Xcompiler "/O2 /EHsc" -D_CRT_SECURE_NO_WARNINGS $(echo "$SRC" | tr '/' '\\') -o $EXE || exit /b 1
 
-echo [..] nvprof metrics: $METRICS
-nvprof --csv --log-file $OUT_CSV $KFILTER --metrics $METRICS $EXE ${WIN_ARGS[*]}
+echo [..] nvprof mode: $METRICS
+$( [ "$METRICS" = trace ] && echo "nvprof --csv --log-file $OUT_CSV --print-gpu-summary $EXE ${WIN_ARGS[*]}" || echo "nvprof --csv --log-file $OUT_CSV $KFILTER --metrics $METRICS $EXE ${WIN_ARGS[*]}" )
 exit /b %ERRORLEVEL%
 EOF
 sed -i 's/$/\r/' "$WIN_DIR/run_profile.bat"   # CRLF line endings for cmd.exe
@@ -110,7 +112,7 @@ fi
 mkdir -p "$ROOT/results"
 [ -s "$SRC_CSV" ] || die "nvprof produced no CSV ($SRC_CSV)."
 cp "$SRC_CSV" "$ROOT/results/"
-if grep -q "No events/metrics were profiled\|Internal profiling error\|ERR_NVGPUCTRPERM" "$ROOT/results/nvprof_${TAG}.csv"; then
+if grep -q "No events/metrics were profiled\|Internal profiling error\|ERR_NVGPUCTRPERM\|cannot be found on device" "$ROOT/results/nvprof_${TAG}.csv"; then
     die "nvprof ran but collected no metrics. See README, Profiling -> Troubleshooting (counter permission or driver branch)."
 fi
 info "Metrics saved to results/nvprof_${TAG}.csv"

@@ -10,7 +10,7 @@ DBGFLAGS  := -O0 -g -G -std=c++17 $(ARCH) -Wno-deprecated-gpu-targets
 
 BIN := bin
 
-.PHONY: all check lookup debug memcheck clean
+.PHONY: all check lookup stats debug memcheck clean
 
 all: lookup
 
@@ -29,6 +29,13 @@ $(BIN)/ip_lookup: src/main.cu src/*.cuh | $(BIN)
 	$(NVCC) $(NVFLAGS) src/main.cu -o $@
 
 lookup: $(BIN)/ip_lookup
+
+# Instrumented build: in-kernel software counters (see docs/MEASUREMENT.md).
+# Never use this binary for timing.
+$(BIN)/ip_lookup_stats: src/main.cu src/*.cuh | $(BIN)
+	$(NVCC) $(NVFLAGS) -DIPBF_STATS src/main.cu -o $@
+
+stats: $(BIN)/ip_lookup_stats
 
 debug: src/main.cu src/*.cuh | $(BIN)
 	$(NVCC) $(DBGFLAGS) src/main.cu -o $(BIN)/ip_lookup_dbg

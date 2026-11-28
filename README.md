@@ -77,21 +77,55 @@ make            # bin/ip_lookup  (-arch sm_61, -O3, -lineinfo)
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin
 make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin"   # compute-sanitizer
 make check      # re-runs the environment test
+make stats      # instrumented build with in-kernel counters (docs/MEASUREMENT.md); never time it
 ```
 
 The skeleton in `src/main.cu` already loads the data, allocates GPU memory and times the kernel with `cudaEvent` (Mlookups/s). The ipBF filters and the kernel are still to be implemented.
 
 ## 5. Profiling
 
-The original proposal mentioned Nsight Compute, which **does not support the GTX 1050 Ti** in any current version. Options, from simplest to most complete:
+Nsight Compute **does not support the GTX 1050 Ti** in any current version, and under WSL no NVIDIA profiler can read Pascal hardware counters. The plan (see `docs/PROPOSAL.md`, section 5):
 
-| Option | Runs on | Provides |
-|---|---|---|
-| **A. Custom instrumentation** | WSL | Kernel time (`cudaEvent`), throughput (Mlookups/s), effective bandwidth compared with the 112 GB/s peak, theoretical occupancy via `cudaOccupancyMaxActiveBlocksPerMultiprocessor`. Already works with this setup. |
-| **B. `nvprof` on native Windows** | Windows | Hardware metrics (`achieved_occupancy`, `gld_efficiency`, `dram_read_throughput`, `l2_tex_read_hit_rate`, `branch_efficiency`...). Requires CUDA 12.9 for Windows and Visual Studio 2022 Build Tools (C++). In the NVIDIA Control Panel → *Desktop → Enable Developer Settings* → *Manage GPU Performance Counters* → "Allow access to all users". The same `.cu` builds on Windows with `nvcc -arch=sm_61`. |
-| **C. Another GPU (Volta or newer)** | University cluster, Colab, etc. | Full Nsight Compute, as in the original proposal. |
+- **Level 1, every experiment (WSL):** `cudaEvent` timing, throughput, effective bandwidth, occupancy API, FP rate. Works out of the box.
+- **Level 2, hardware metrics (native Windows):** `nvprof`, launched **from WSL** by `scripts/win_profile.sh`, so Claude Code (running in WSL) can collect metrics without you switching to Windows.
 
-The plan adopted in `docs/PROPOSAL.md` is A for every experiment plus B for hardware metrics.
+### 5.1 One-time Windows setup for `nvprof`
+
+1. **Visual Studio 2022 Build Tools.** Install from <https://visualstudio.microsoft.com/downloads/> (*Tools for Visual Studio → Build Tools for Visual Studio 2022*) and select the **"Desktop development with C++"** workload. CUDA 12.9 supports VS 2019 and 2022, not VS 2026.
+2. **CUDA Toolkit 12.9 for Windows.** From the [CUDA Toolkit archive](https://developer.nvidia.com/cuda-toolkit-archive), open **CUDA Toolkit 12.9.x** and pick *Windows → x86_64 → 10/11 → exe (network)*. In the installer choose **Custom** and **untick "Driver components" / "Display Driver"**, otherwise it replaces your 582.78 driver with an older one. Keep *CUDA → Development, Runtime, Tools* (this includes `nvprof` and CUPTI).
+3. **Allow GPU counter access for non-admin users.** NVIDIA Control Panel → *Desktop* menu → enable **Enable Developer Settings** → *Developer → Manage GPU Performance Counters* → **"Allow access to the GPU performance counters to all users"**. This matters because programs launched from WSL do not run as administrator.
+4. **Test from WSL:**
+   ```bash
+   cmd.exe /c ver                                            # WSL -> Windows interop works
+   SRC=src/check_gpu.cu scripts/win_profile.sh smoke         # builds the SAXPY check and profiles it
+   head results/nvprof_smoke.csv
+   ```
+
+### 5.2 Usage
+
+```bash
+scripts/win_profile.sh <tag> [program args...]
+# e.g.
+KERNELS=lookup_kernel scripts/win_profile.sh v1_naive data/processed/prefixes.txt data/processed/queries.bin
+# -> results/nvprof_v1_naive.csv
+```
+
+Use `METRICS=trace` for a GPU time summary only (no counters). This is the mode that works on driver 582.78.
+
+The script copies `src/` and any file arguments to `C:\apcp-prof`, builds a Windows `.exe` with `nvcc` + MSVC for `sm_61`, runs `nvprof --csv --metrics ...` and copies the CSV back to `results/`. Override `METRICS`, `KERNELS`, `SRC` or `WIN_DIR` through environment variables. nvprof replays each kernel once per metric group, so use a **smaller query batch** (e.g. 10^6) for profiling runs. Timing numbers always come from the Level 1 runs, never from profiled runs.
+
+Do not run WSL benchmarks while a profiling run is active: both use the same GPU.
+
+### 5.3 Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `cupti64_*.dll` not found | The script already adds `extras\CUPTI\lib64` to the PATH; check that CUDA 12.9 for Windows was installed with its Tools components. |
+| `ERR_NVGPUCTRPERM` / permission errors | Step 5.1.3 (counter access for all users), then reboot. |
+| `Internal profiling error 4212:27`, `CUDA profiling error`, `Event "..." cannot be found on device 0` or "No events/metrics were profiled" (while plain `nvprof app.exe` tracing works) | Known `nvprof` + R580-driver issue reported on Pascal. NVIDIA suggested using an **R575** driver. Install the latest **576.xx** driver for the GTX 1050 Ti (notebook), keeping the R580 driver installer around to switch back. 576.xx still runs CUDA 12.9, and `setup_wsl_cuda.sh` accepts it. |
+| `vswhere.exe` / MSVC not found | Step 5.1.1 (Build Tools with the C++ workload). |
+
+If nvprof cannot be made to work, the report can still rely on the Level 1 metrics, and this limitation should be stated.
 
 ## Layout
 
@@ -99,6 +133,7 @@ The plan adopted in `docs/PROPOSAL.md` is A for every experiment plus B for hard
 CLAUDE.md                instructions for Claude Code (imports docs/PROPOSAL.md and docs/ipBF.md)
 docs/PROPOSAL.md         project specification and profiling methodology
 docs/ipBF.md             base algorithm (ipBF paper), errata and implementation decisions
+docs/MEASUREMENT.md      tool status, experiments E1–E9, software counters, CSV schema
 docs/ref/                original paper PDF (not versioned)
 setup_wsl_cuda.sh        full WSL setup
 Makefile                 sm_61 build (release, debug, memcheck)
@@ -106,7 +141,7 @@ src/check_gpu.cu         environment test (properties + bandwidth)
 src/main.cu              IP lookup skeleton
 src/io.cuh               prefix and query loaders
 src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
-scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries;
+scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_profile.sh (nvprof on Windows);
                          patch_cuda_glibc.sh (patches CUDA headers for glibc 2.41+)
 data/  results/          raw/processed data and experiment results
 ```
