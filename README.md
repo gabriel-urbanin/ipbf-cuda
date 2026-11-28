@@ -1,35 +1,35 @@
-# TP APCP — IP Lookup via 3D Bloom Filter (CUDA)
+# APCP project: IP Lookup via 3D Bloom Filter (CUDA)
 
-Ambiente: i7-8750H · 8 GB RAM · **GTX 1050 Ti (Pascal, CC 6.1)** · Windows + WSL2.
+Environment: i7-8750H · 8 GB RAM · **GTX 1050 Ti (Pascal, CC 6.1)** · Windows + WSL2.
 
-Este README cobre **instalação e uso**. A especificação do trabalho e a metodologia de medição estão em [`docs/PROPOSTA.md`](docs/PROPOSTA.md).
+This README covers **installation and usage**. The project specification and the measurement methodology are in [`docs/PROPOSAL.md`](docs/PROPOSAL.md); the algorithm is in [`docs/ipBF.md`](docs/ipBF.md).
 
-> ⚠️ **Três restrições da GTX 1050 Ti que definem todo o setup**
-> 1. **Driver Windows: use a série R580 (581.xx).** A partir da série 590 a NVIDIA retirou o suporte às GTX 10. Não atualize para 590+.
-> 2. **CUDA Toolkit: use 12.9.** O CUDA 13.0 removeu a compilação para Maxwell/Pascal/Volta.
-> 3. **O Nsight Compute não roda na 1050 Ti.** O suporte a Pascal saiu na versão 2020.1, e no WSL os profilers só funcionam de Volta em diante. Veja a seção *Profiling* abaixo.
+> ⚠️ **Three GTX 1050 Ti constraints shape the whole setup**
+> 1. **Windows driver: use the R580 branch (581.xx / 582.xx).** From the 590 branch onwards NVIDIA dropped GTX 10 support. Do not upgrade to 590+.
+> 2. **CUDA Toolkit: use 12.9.** CUDA 13.0 removed compilation for Maxwell/Pascal/Volta.
+> 3. **Nsight Compute does not run on the 1050 Ti.** Pascal support was removed in version 2020.1, and under WSL the profilers only work on Volta and newer. See *Profiling* below.
 
 ---
 
-## 1. No Windows (uma vez)
+## 1. On Windows (once)
 
-1. **Driver NVIDIA da série R580.** Em <https://www.nvidia.com/Download/index.aspx> escolha *GeForce GTX 1050 Ti (Notebooks)*, tipo Game Ready ou Studio, e pegue a versão **581.xx** mais recente. Instale com *Instalação personalizada → Instalação limpa*.
-   - **Não** instale nenhum driver NVIDIA dentro do WSL. O driver do Windows já é exposto ao Linux.
-   - Para o Windows Update não trocar o driver, desative a atualização automática de drivers.
-2. **Notebook com Optimus (Intel + NVIDIA):** no Painel de Controle NVIDIA → *Gerenciar configurações 3D*, deixe o *processador gráfico preferencial* em "Processador NVIDIA de alto desempenho" e ligue o carregador na tomada durante os benchmarks.
-3. **Memória do WSL (recomendado com 8 GB de RAM).** Crie `C:\Users\<você>\.wslconfig`:
+1. **NVIDIA driver from the R580 branch.** At <https://www.nvidia.com/Download/index.aspx> pick *GeForce 10 Series (Notebooks) → GeForce GTX 1050 Ti*, and get the latest **R580-branch** release (582.78 at the time of writing). Install with *Custom → Perform a clean installation*.
+   - Do **not** install any NVIDIA driver inside WSL. The Windows driver is already exposed to Linux.
+   - Stop Windows Update from replacing the driver: *Settings → System → About → Advanced system settings → Hardware → Device Installation Settings → "No"*.
+2. **Optimus laptops (Intel + NVIDIA):** in the NVIDIA Control Panel → *Manage 3D settings*, set the *preferred graphics processor* to "High-performance NVIDIA processor", and keep the charger plugged in during benchmarks.
+3. **WSL memory (recommended with 8 GB of RAM).** Create `C:\Users\<you>\.wslconfig`:
    ```ini
    [wsl2]
    memory=5GB
    swap=4GB
    processors=12
    ```
-   Depois rode `wsl --shutdown` no PowerShell e abra o WSL de novo.
-4. Atualize o kernel do WSL: `wsl --update` no PowerShell.
+   Then run `wsl --shutdown` in PowerShell and reopen WSL.
+4. Update the WSL kernel: `wsl --update` in PowerShell.
 
-## 2. No WSL
+## 2. In WSL
 
-Copie esta pasta para o **sistema de arquivos do Linux** (ex.: `~/apcp-bloom`). Compilar em `/mnt/c/...` é bem mais lento.
+Keep this folder in the **Linux filesystem** (e.g. `~/apcp-bloom`). Building under `/mnt/c/...` is much slower.
 
 ```bash
 cd ~/apcp-bloom
@@ -38,71 +38,75 @@ chmod +x setup_wsl_cuda.sh scripts/*.sh
 source ~/.bashrc
 ```
 
-O script:
-- confere se a GPU aparece no WSL (`nvidia-smi`) e se o driver está na faixa certa (576–589, ou seja, série R580);
-- instala compiladores (incluindo o GCC 14, exigido pelo CUDA 12.9), CMake, gdb, `bgpdump` (lê os RIBs do RouteViews) e `libpcap` (lê traces);
-- instala o **`cuda-toolkit-12-9`** pelo repositório da NVIDIA para WSL e trava a versão com `apt-mark hold`;
-- configura `PATH` e `LD_LIBRARY_PATH`;
-- cria um venv Python (`numpy`, `pandas`, `matplotlib`, `dpkt`, `mmh3`);
-- compila e roda `src/check_gpu.cu`. A saída deve mostrar `Compute capability : 6.1` e `Ambiente CUDA OK.`
+The script:
+- checks that the GPU is visible in WSL (`nvidia-smi`) and that the driver is in the right range (576–589, i.e. the R580 branch);
+- installs compilers (including GCC 14, required by CUDA 12.9), CMake, gdb, `bgpdump` (reads RouteViews RIBs) and `libpcap` (reads traces);
+- installs **`cuda-toolkit-12-9`** from NVIDIA's WSL repository and pins it with `apt-mark hold`;
+- patches the CUDA headers when glibc is 2.41 or newer (`scripts/patch_cuda_glibc.sh`);
+- configures `PATH` and `LD_LIBRARY_PATH`;
+- creates a Python venv (`numpy`, `pandas`, `matplotlib`, `dpkt`, `mmh3`);
+- builds and runs `src/check_gpu.cu`. The output should show `Compute capability : 6.1` and `CUDA environment OK.`
 
-## 3. Dados
+It is safe to re-run the script at any time (for example after an interrupted install).
 
-### RouteViews (carga do filtro)
+## 3. Data
+
+### RouteViews (filter contents)
 ```bash
 scripts/download_routeviews.sh 2026.11 20261101 0000     # ~100 MB .bz2
 scripts/extract_prefixes.sh data/routeviews/rib.20261101.0000.bz2
-# -> data/processed/prefixes.txt  ("a.b.c.d/len ASN"), ~1 milhão de prefixos IPv4
+# -> data/processed/prefixes.txt  ("a.b.c.d/len ASN"), ~1 million IPv4 prefixes
 ```
-O script também mostra a distribuição por comprimento de prefixo, útil para dimensionar as camadas do filtro.
+The script also prints the distribution by prefix length, useful for sizing the filters.
 
-### CAIDA (tráfego de busca)
-Os traces anonimizados exigem **cadastro e aceite da política de uso** em <https://www.caida.org/catalog/datasets/request_user_info_forms/passive_dataset_request/>. A aprovação pode levar alguns dias, então **peça já**.
-Com acesso liberado, baixe os `.pcap.gz` para `data/caida/` e rode:
+### CAIDA (lookup traffic)
+Anonymized traces require **registration and acceptance of the usage policy** at <https://www.caida.org/catalog/datasets/request_user_info_forms/passive_dataset_request/> (approval usually takes 2–3 business days). Download only one or two short trace files into `data/caida/` and run:
 ```bash
 source .venv/bin/activate
 python scripts/pcap_to_queries.py data/caida/*.pcap.gz -o data/processed/queries.bin
 ```
-Enquanto o acesso não sai, gere carga sintética com base nos próprios prefixos:
+Until access is granted, generate a synthetic workload from the prefixes themselves:
 ```bash
 python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
 ```
 
-## 4. Compilar e rodar
+## 4. Build and run
 
 ```bash
 make            # bin/ip_lookup  (-arch sm_61, -O3, -lineinfo)
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin
 make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin"   # compute-sanitizer
-make check      # reexecuta o teste do ambiente
+make check      # re-runs the environment test
 ```
 
-O esqueleto em `src/main.cu` já carrega os dados, aloca memória na GPU e mede o kernel com `cudaEvent` (Mlookups/s). Falta implementar o filtro e o kernel.
+The skeleton in `src/main.cu` already loads the data, allocates GPU memory and times the kernel with `cudaEvent` (Mlookups/s). The ipBF filters and the kernel are still to be implemented.
 
 ## 5. Profiling
 
-A proposta cita o Nsight Compute, que **não suporta a GTX 1050 Ti** em nenhuma versão atual. Opções, da mais simples para a mais completa:
+The original proposal mentioned Nsight Compute, which **does not support the GTX 1050 Ti** in any current version. Options, from simplest to most complete:
 
-| Opção | Onde roda | O que entrega |
+| Option | Runs on | Provides |
 |---|---|---|
-| **A. Instrumentação própria** | WSL | Tempo de kernel (`cudaEvent`), throughput (Mlookups/s), banda efetiva (GB/s) comparada ao pico de 112 GB/s, ocupação teórica via `cudaOccupancyMaxActiveBlocksPerMultiprocessor`. Já funciona com este setup. |
-| **B. `nvprof` no Windows nativo** | Windows | Métricas de hardware (`achieved_occupancy`, `gld_efficiency`, `dram_read_throughput`, `l2_tex_hit_rate`, `branch_efficiency`...). Exige CUDA 12.9 para Windows e Visual Studio 2022 Build Tools (C++). No Painel de Controle NVIDIA → *Desktop → Ativar configurações do desenvolvedor* → *Gerenciar contadores de desempenho da GPU* → "Permitir acesso a todos os usuários". O mesmo `.cu` compila no Windows com `nvcc -arch=sm_61`. |
-| **C. Outra GPU (Volta ou mais nova)** | Cluster do DCC, Colab etc. | Nsight Compute completo, como está na proposta. |
+| **A. Custom instrumentation** | WSL | Kernel time (`cudaEvent`), throughput (Mlookups/s), effective bandwidth compared with the 112 GB/s peak, theoretical occupancy via `cudaOccupancyMaxActiveBlocksPerMultiprocessor`. Already works with this setup. |
+| **B. `nvprof` on native Windows** | Windows | Hardware metrics (`achieved_occupancy`, `gld_efficiency`, `dram_read_throughput`, `l2_tex_read_hit_rate`, `branch_efficiency`...). Requires CUDA 12.9 for Windows and Visual Studio 2022 Build Tools (C++). In the NVIDIA Control Panel → *Desktop → Enable Developer Settings* → *Manage GPU Performance Counters* → "Allow access to all users". The same `.cu` builds on Windows with `nvcc -arch=sm_61`. |
+| **C. Another GPU (Volta or newer)** | University cluster, Colab, etc. | Full Nsight Compute, as in the original proposal. |
 
-Sugestão: desenvolver e medir throughput no WSL (A) e coletar as métricas de baixo nível com `nvprof` no Windows (B). Vale **avisar o professor e ajustar a seção 2 da proposta**, trocando "Nsight Compute" por "nvprof (métricas de hardware) + instrumentação com CUDA events".
+The plan adopted in `docs/PROPOSAL.md` is A for every experiment plus B for hardware metrics.
 
-## Estrutura
+## Layout
 
 ```
-CLAUDE.md                instruções para o Claude Code (importa docs/PROPOSTA.md)
-docs/PROPOSTA.md         especificação do trabalho e metodologia de profiling
-setup_wsl_cuda.sh        instalação completa no WSL
-Makefile                 build para sm_61 (release, debug, memcheck)
-src/check_gpu.cu         teste do ambiente (propriedades + banda)
-src/main.cu              esqueleto do IP lookup
-src/io.cuh               leitura de prefixos e consultas
-src/cuda_utils.cuh       CUDA_CHECK e GpuTimer
-scripts/                 RouteViews -> prefixos; pcap CAIDA -> consultas;
-                         patch_cuda_glibc.sh (corrige headers do CUDA p/ glibc 2.41+)
-data/  results/          dados brutos/processados e resultados
+CLAUDE.md                instructions for Claude Code (imports docs/PROPOSAL.md and docs/ipBF.md)
+docs/PROPOSAL.md         project specification and profiling methodology
+docs/ipBF.md             base algorithm (ipBF paper), errata and implementation decisions
+docs/ref/                original paper PDF (not versioned)
+setup_wsl_cuda.sh        full WSL setup
+Makefile                 sm_61 build (release, debug, memcheck)
+src/check_gpu.cu         environment test (properties + bandwidth)
+src/main.cu              IP lookup skeleton
+src/io.cuh               prefix and query loaders
+src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
+scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries;
+                         patch_cuda_glibc.sh (patches CUDA headers for glibc 2.41+)
+data/  results/          raw/processed data and experiment results
 ```

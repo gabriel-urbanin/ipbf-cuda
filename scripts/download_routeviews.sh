@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Baixa um snapshot RIB (tabela BGP completa) do RouteViews.
-# Uso: scripts/download_routeviews.sh [AAAA.MM] [AAAAMMDD] [HHMM] [coletor]
-#   ex.: scripts/download_routeviews.sh 2026.11 20261101 0000
-#   coletor padrão: "" (route-views2, o principal). Outros: route-views.sydney, route-views.linx ...
-# Lista de arquivos: https://archive.routeviews.org/bgpdata/
+# Downloads a RIB snapshot (full BGP table) from RouteViews.
+# Usage: scripts/download_routeviews.sh [YYYY.MM] [YYYYMMDD] [HHMM] [collector]
+#   e.g.: scripts/download_routeviews.sh 2026.11 20261101 0000
+#   default collector: "" (route-views2, the main one). Others: route-views.sydney, route-views.linx ...
+# File listing: https://archive.routeviews.org/bgpdata/
 set -euo pipefail
 
 YM=${1:-$(date -u +%Y.%m)}
@@ -17,6 +17,6 @@ URL="$BASE/bgpdata/$YM/RIBS/rib.$YMD.$HM.bz2"
 
 OUT_DIR="$(dirname "$0")/../data/routeviews"
 mkdir -p "$OUT_DIR"
-echo "Baixando $URL"
+echo "Downloading $URL"
 wget -c -O "$OUT_DIR/rib.$YMD.$HM.bz2" "$URL"
-echo "Salvo em $OUT_DIR/rib.$YMD.$HM.bz2"
+echo "Saved to $OUT_DIR/rib.$YMD.$HM.bz2"

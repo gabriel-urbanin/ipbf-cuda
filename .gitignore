@@ -5,16 +5,16 @@ bin/
 *.cubin
 *.fatbin
 
-# ambiente Python
+# Python environment
 .venv/
 __pycache__/
 
-# dados (grandes / regeneráveis) — mantém só a estrutura das pastas
+# data (large / reproducible) — keep only the folder structure
 data/**
 !data/**/
 !data/**/.gitkeep
 
-# profiling / saídas temporárias
+# profiling / temporary outputs
 *.nvvp
 *.nvprof
 *.ncu-rep
@@ -22,13 +22,16 @@ data/**
 *.sqlite
 core*
 
-# editores / sistema
+# editors / OS
 .vscode/
 *.swp
 .DS_Store
 Zone.Identifier
 *:Zone.Identifier
 
-# Claude Code (preferências pessoais)
+# Claude Code (personal preferences)
 CLAUDE.local.md
 .claude/settings.local.json
+
+# papers (copyrighted; keep local only)
+docs/ref/*.pdf

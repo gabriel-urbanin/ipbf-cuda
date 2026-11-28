@@ -1,31 +1,71 @@
 # CLAUDE.md
 
-Trabalho final de APCP (UFMG): IP lookup IPv4 (longest prefix match) com 3D Bloom Filter em CUDA, numa GTX 1050 Ti.
-Especificação completa, restrições e metodologia: @docs/PROPOSTA.md
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Comandos
+Final project for APCP (Parallel Computer Architecture and Programming, UFMG): IPv4 IP lookup with ipBF (3D Bloom Filter), comparing a serial CPU implementation against a CUDA implementation on a GTX 1050 Ti.
+Full specification, constraints and methodology: @docs/PROPOSAL.md
+Algorithm (ipBF paper, errata and decisions): @docs/ipBF.md. Avoid using the PDF in `docs/ref/` as a source: text extraction loses notation (B1 vs. B1′) and the paper's equations contain errors. Open it only when the information is not in `docs/ipBF.md`, and double-check any notation taken from it.
 
-- `make` → compila `bin/ip_lookup` (release, `-O3 -lineinfo`)
-- `make check` → teste do ambiente (GPU, CC 6.1, banda)
-- `make debug` / `make memcheck ARGS="<prefixes> <queries>"` → build com `-G` e `compute-sanitizer`
+## Project state and decisions
+
+- The code is a skeleton: `src/main.cu` loads the data, allocates GPU buffers and times a stub `lookup_kernel` that writes `-1`. The filters, the resolution hash table, the serial version and the ground-truth LPM do not exist yet. The roadmap is v0 to v5 in section 6 of the proposal. Update this bullet as versions land.
+- Decisions D1 to D5 in section 4 of `docs/ipBF.md` are all closed by the project author: implement them as written and do not reopen them. Under D1 the ticked option, (b), is the chosen one, and the unticked (a) and (c) are the rejected alternatives. If a new design gap comes up that those decisions do not cover, ask instead of choosing silently, then record the answer in that section.
+- Concrete values that the decisions leave free (bits per item `c`, the primes x, y, z, the table load factor) are experiment parameters. Keep them configurable so the sweeps in section 5.2 of the proposal can vary them.
+
+## Commands
+
+- `make` → builds `bin/ip_lookup` (release, `-O3 -lineinfo`)
+- `make check` → environment test (GPU, CC 6.1, bandwidth)
+- `make debug` → builds `bin/ip_lookup_dbg` (`-O0 -g -G`)
+- `make memcheck ARGS="<prefixes> <queries>"` → runs the debug build under `compute-sanitizer`
 - `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin`
-- Dados: `scripts/download_routeviews.sh`, `scripts/extract_prefixes.sh`, `python scripts/pcap_to_queries.py` (ativar antes com `source .venv/bin/activate`)
+- There is no test suite or linter. Correctness is checked by comparing against the CPU reference (see Conventions) and with `make memcheck`.
 
-## Regras do ambiente (não negociáveis)
+Data pipeline, in order (`data/processed/` starts empty):
 
-- GPU Pascal, **sm_61**: todo código compila com `-gencode arch=compute_61,code=sm_61`. Não usar recursos de CC ≥ 7.0 (tensor cores, `__reduce_*_sync`, cp.async etc.).
-- **CUDA 12.9 apenas.** Nunca instalar CUDA 13, os pacotes `cuda`/`cuda-toolkit` sem versão nem drivers NVIDIA dentro do WSL.
-- Compilador host: `g++-14` (o Makefile detecta). Não usar `-allow-unsupported-compiler`.
-- Profiling: **Nsight Compute e nvprof não funcionam aqui** (Pascal + WSL). Medir com `GpuTimer` (cudaEvent), conforme a seção 5 da proposta.
-- VRAM de 4 GiB e RAM do WSL de cerca de 5 GB: dimensionar lotes e estruturas de acordo.
+```bash
+scripts/download_routeviews.sh 2026.11 20261101 0000                 # -> data/routeviews/rib.20261101.0000.bz2
+scripts/extract_prefixes.sh data/routeviews/rib.20261101.0000.bz2    # -> data/processed/prefixes.txt (needs bgpdump)
+source .venv/bin/activate
+python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
+# with CAIDA access: python scripts/pcap_to_queries.py data/caida/*.pcap.gz -o data/processed/queries.bin
+```
 
-## Convenções
+## Code structure
 
-- Código em C++17/CUDA. Comentários e mensagens em português.
-- Toda nova versão de kernel precisa ser validada contra a referência em CPU (100% dos resultados iguais) antes de ser medida.
-- Resultados de experimentos vão em `results/*.csv` (uma linha por execução). Gráficos são gerados por script a partir dos CSVs.
-- Headers compartilhados em `src/*.cuh`. Ferramentas de dados em `scripts/`.
+- **Single translation unit.** The Makefile compiles only `src/main.cu` (and `src/check_gpu.cu` for `make check`). Everything else is header-only `inline` code in `src/*.cuh`, and the build rule depends on `src/*.cuh`. Add new modules as `.cuh` headers, or extend the Makefile if a second `.cu` is needed.
+- **Serial and CUDA must share the same code** for the hash, the filter indexing and the table probe (same function, parameters and memory layout, per section 5 of `docs/ipBF.md`). Write those as `__host__ __device__` functions in a `.cuh` instead of keeping two copies.
+- **LPM is done by prefix expansion (decision D1(b)), which shapes every component:**
+  - Build: each `/L` prefix is expanded to the next length in {8, 16, 24, 32}. An entry is `(address with the remaining octets zeroed, length)`, and that pair is both the filter key and the hash table key.
+  - When two prefixes expand to the same entry, the one with the longest original length must keep the next hop. Otherwise the result will not match the ground truth.
+  - Lookup: up to four rounds per query (/32, then /24, /16, /8). Each round runs the two ipBF chains and, on a filter hit, confirms in the hash table. The first confirmed hit is the answer.
+  - The ground-truth LPM must be built from the original, unexpanded prefixes so that it also validates the expansion step.
+  - The expansion multiplies the entry count. Print and record that count, and size the filters and the table from it, not from the number of lines in `prefixes.txt`.
+- **Data contracts** (`src/io.cuh`):
+  - `prefixes.txt`: one `a.b.c.d/len origin_ASN` per line, loaded into `Prefix{addr, len, next_hop}`. The origin ASN stands in for the next hop.
+  - `queries.bin`: raw little-endian `uint32`, one destination IP per packet.
+  - IPs are in host byte order with the first octet in the top byte (`o1 << 24 | ... | o4`). Octet extraction for the forward and reverse filter keys must follow this.
+  - Kernel output is one `int32_t` per query: the next hop, or `-1` for "no route".
+- **Synthetic queries** are drawn inside existing prefixes with a fixed seed (42), so they are reproducible and every query has a route. That workload never exercises the "no route" path.
+- **Timing** goes through `GpuTimer` (`src/cuda_utils.cuh`), which takes an optional stream. Wrap CUDA calls in `CUDA_CHECK`.
 
-## Arquivos que não devem ser lidos inteiros
+## Environment rules (non-negotiable)
 
-`data/` contém arquivos grandes (RIB de cerca de 100 MB, cerca de 1 milhão de prefixos, consultas binárias). Inspecionar só com `head`, `wc -l` ou `ls -lh`. `.venv/` e `bin/` são gerados.
+- Pascal GPU, **sm_61**: all code is built with `-gencode arch=compute_61,code=sm_61`. Do not use CC ≥ 7.0 features (tensor cores, `__reduce_*_sync`, cp.async, etc.).
+- **CUDA 12.9 only.** Never install CUDA 13, the unversioned `cuda`/`cuda-toolkit` packages, or any NVIDIA driver inside WSL.
+- Host compiler: `g++-14` (the Makefile detects it). Do not use `-allow-unsupported-compiler`.
+- If `nvcc` fails with "exception specification is incompatible" in `math_functions.h`, the CUDA headers lost their glibc 2.41+ patch (for example after a reinstall). The fix is `scripts/patch_cuda_glibc.sh`, which uses `sudo`: ask the user to run it.
+- Profiling: **Nsight Compute and nvprof do not work here** (Pascal + WSL). Measure with `GpuTimer` (cudaEvent) as described in section 5 of the proposal.
+- 4 GiB VRAM and about 5 GB of RAM in WSL: size batches and data structures accordingly.
+
+## Conventions
+
+- C++17/CUDA code. Comments, identifiers and messages in English.
+- Exception: the final report lives in `latex/` and is written in Brazilian Portuguese, one `.tex` file per section (section 7 of the proposal).
+- Every new kernel version must be validated against the CPU reference (100% identical results) before being measured.
+- Experiment results go to `results/*.csv` (one row per run). Plots are generated by scripts from the CSVs.
+- Shared headers in `src/*.cuh`; data tools in `scripts/`.
+
+## Files not to read in full
+
+`data/` holds large files (RIB of about 100 MB, about 1M prefixes, binary queries). Inspect only with `head`, `wc -l` or `ls -lh`. `.venv/` and `bin/` are generated.

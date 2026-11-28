@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Extrai os IPs de destino IPv4 de um trace pcap (CAIDA) para um arquivo binário
-de uint32 (little-endian), na ordem dos pacotes, para usar como carga de busca.
+"""Extracts IPv4 destination addresses from a pcap trace (CAIDA) into a binary
+file of little-endian uint32, in packet order, to be used as the lookup workload.
 
-Os traces CAIDA "anonymized" são capturas de enlace sem cabeçalho Ethernet
-(linktype RAW / IPv4 direto); este script trata os dois casos.
+CAIDA anonymized traces are link-level captures without an Ethernet header
+(RAW / plain IPv4 linktype); this script handles both cases.
 
-Uso:
+Usage:
     python scripts/pcap_to_queries.py data/caida/equinix-*.pcap.gz -o data/processed/queries.bin
     python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
 """
@@ -39,7 +39,7 @@ def ips_from_pcap(path, limit=None):
             try:
                 if dlt == dpkt.pcap.DLT_EN10MB:
                     ip = dpkt.ethernet.Ethernet(buf).data
-                else:  # RAW / IPv4 direto (padrão dos traces CAIDA)
+                else:  # RAW / plain IPv4 (CAIDA traces default)
                     ip = dpkt.ip.IP(buf)
                 if isinstance(ip, dpkt.ip.IP):
                     yield struct.unpack("!I", ip.dst)[0]
@@ -48,7 +48,7 @@ def ips_from_pcap(path, limit=None):
 
 
 def synthetic(n, prefixes_path):
-    """Gera IPs aleatórios dentro dos prefixos (útil antes de ter acesso ao CAIDA)."""
+    """Generates random IPs inside the prefixes (useful before CAIDA access)."""
     nets = []
     with open(prefixes_path) as f:
         for line in f:
@@ -56,7 +56,7 @@ def synthetic(n, prefixes_path):
             addr, ln = cidr.split("/")
             nets.append((struct.unpack("!I", socket.inet_aton(addr))[0], int(ln)))
     rnd = random.Random(42)
-    for _ in tqdm(range(n), desc="sintético"):
+    for _ in tqdm(range(n), desc="synthetic"):
         base, ln = rnd.choice(nets)
         host_bits = 32 - ln
         yield base | (rnd.getrandbits(host_bits) if host_bits else 0)
@@ -66,23 +66,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pcaps", nargs="*")
     ap.add_argument("-o", "--out", required=True)
-    ap.add_argument("--limit", type=int, help="máximo de pacotes por arquivo")
+    ap.add_argument("--limit", type=int, help="max packets per file")
     ap.add_argument("--synthetic", type=int, metavar="N")
     ap.add_argument("--prefixes")
     a = ap.parse_args()
 
     if a.synthetic:
         if not a.prefixes:
-            sys.exit("--synthetic requer --prefixes")
+            sys.exit("--synthetic requires --prefixes")
         gen = synthetic(a.synthetic, a.prefixes)
     else:
         if not a.pcaps:
-            sys.exit("informe arquivos pcap ou --synthetic")
+            sys.exit("give pcap files or --synthetic")
         gen = (ip for p in a.pcaps for ip in ips_from_pcap(p, a.limit))
 
     arr = np.fromiter(gen, dtype="<u4")
     arr.tofile(a.out)
-    print(f"{arr.size} IPs gravados em {a.out} ({arr.nbytes / 2**20:.1f} MiB)")
+    print(f"{arr.size} IPs written to {a.out} ({arr.nbytes / 2**20:.1f} MiB)")
 
 
 if __name__ == "__main__":

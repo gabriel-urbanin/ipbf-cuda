@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Converte um RIB MRT (RouteViews) em lista de prefixos IPv4 únicos:
-#   "a.b.c.d/len ASN_de_origem"
-# Uso: scripts/extract_prefixes.sh data/routeviews/rib.AAAAMMDD.HHMM.bz2 [saida]
+# Converts a RouteViews MRT RIB into a list of unique IPv4 prefixes:
+#   "a.b.c.d/len origin_ASN"
+# Usage: scripts/extract_prefixes.sh data/routeviews/rib.YYYYMMDD.HHMM.bz2 [output]
 set -euo pipefail
 
-RIB=${1:?informe o arquivo rib.*.bz2}
+RIB=${1:?give the rib.*.bz2 file}
 OUT=${2:-"$(dirname "$0")/../data/processed/prefixes.txt"}
 mkdir -p "$(dirname "$OUT")"
 
-# bgpdump -m: TABLE_DUMP2|ts|B|peer_ip|peer_as|PREFIXO|AS_PATH|...
-# Mantém só IPv4, pega o último AS do caminho como "next hop" sintético
-# e deduplica por prefixo (o mesmo prefixo é visto por vários peers).
+# bgpdump -m: TABLE_DUMP2|ts|B|peer_ip|peer_as|PREFIX|AS_PATH|...
+# Keeps IPv4 only, takes the last AS of the path as a synthetic "next hop"
+# and deduplicates by prefix (the same prefix is seen by many peers).
 bgpdump -m "$RIB" 2>/dev/null \
   | awk -F'|' '$6 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
         n = split($7, path, " "); origin = path[n]; gsub(/[{}]/, "", origin);
@@ -18,6 +18,6 @@ bgpdump -m "$RIB" 2>/dev/null \
     }' \
   > "$OUT"
 
-echo "Prefixos únicos: $(wc -l < "$OUT")  ->  $OUT"
-echo "Distribuição por comprimento:"
+echo "Unique prefixes: $(wc -l < "$OUT")  ->  $OUT"
+echo "Distribution by prefix length:"
 awk '{ split($1, a, "/"); c[a[2]]++ } END { for (l = 0; l <= 32; l++) if (c[l]) printf "  /%-2d %8d\n", l, c[l] }' "$OUT"

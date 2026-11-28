@@ -1,0 +1,84 @@
+# Base paper: ipBF (IP lookup with a 3D Bloom Filter)
+
+> Patgiri, R.; Borgohain, S. K.; Nayak, S. **"ipBF: A Fast and Accurate IP Address Lookup Using 3D Bloom Filter."** In: *Intelligent Systems Design and Applications (ISDA 2018)*, AISC 941, Springer, 2020, pp. 182–191. doi:10.1007/978-3-030-16660-1_18
+>
+> The original PDF is in `docs/ref/ipBF.pdf` (for human reference only, not versioned). **Use this file as the source of the algorithm.** Text extracted from the PDF loses the marks that distinguish forward from reverse filters (B1 vs. B1′), and the equations contain errors (section 3).
+
+Project goal: implement ipBF **serially (CPU)**, faithful to this document, and the **same logic in CUDA**, and compare the two.
+
+---
+
+## 1. 3D Bloom Filter (3DBF)
+
+- The filter is a 3D array `B[x][y][z]` of **β-bit** words (in the paper β = 64, i.e. `uint64_t`), all initialized to zero.
+- `x`, `y` and `z` are **prime numbers**. Total size is `m = x·y·z·β` bits.
+- Each item κ takes **a single bit** (it is a Bloom filter with k = 1):
+  ```
+  h = Murmur(κ)
+  i = h % x ;  j = h % y ;  k = h % z ;  ρ = h % β
+  insert:  B[i][j][k] |= (1ULL << ρ)
+  test:    (B[i][j][k] >> ρ) & 1        // see erratum E1
+  ```
+
+## 2. ipBF: eight 3DBFs
+
+An address `o1.o2.o3.o4` is inserted into **8 filters**: four in forward order (F1 to F4, called B1 to B4 in the paper) and four in reverse order (R1 to R4, called B1′ to B4′ in the paper). Each level drops the leading octet.
+
+| Level | Forward filter | Key | Reverse filter | Key |
+|---|---|---|---|---|
+| 1 | F1 | `o1.o2.o3.o4` | R1 | `o4.o3.o2.o1` |
+| 2 | F2 | `o2.o3.o4` | R2 | `o3.o2.o1` |
+| 3 | F3 | `o3.o4` | R3 | `o2.o1` |
+| 4 | F4 | `o4` | R4 | `o1` |
+
+The cost is 8 bits per address, one in each filter.
+
+**Lookup** (eqs. 3 and 4 in the paper):
+```
+flagF = F1(o1o2o3o4) && F2(o2o3o4) && F3(o3o4) && F4(o4)      // stops at the first "no"
+flagR = R1(o4o3o2o1) && R2(o3o2o1) && R3(o2o1) && R4(o1)
+present = flagF && flagR
+```
+The two chains are evaluated **serially**, forward first, then reverse. If `present` is true, the **hash table** holding the routing information (next hop) is queried. If it is false, the table is not accessed. The filter exists to avoid unnecessary table accesses.
+
+## 3. Errata and issues in the paper
+
+- **E1 (inverted test):** the paper's eq. (2), `Flag = (B ⊕ (1<<ρ)) AND (1<<ρ)`, is non-zero when the bit is **clear**. Implement the conventional test `(B >> ρ) & 1`.
+- **E2 (notation):** the text writes `i = h%x, y = h%y`. Read it as `j = h%y`.
+- **E3:** "an IPv4 address is 32 bytes" should be 32 **bits**.
+- **E4 (false positives):** the paper claims an ipBF false positive is "impractical", without experiments. The 8 filters are not independent (their keys derive from the same address). **Measure the FP rate empirically.**
+- **E5:** the paper has **no experimental evaluation** (no performance numbers to reproduce) and gives no values for x, y, z or the Murmur variant used.
+- **E6:** the hash table is described as "on-chip" but without details (key, size, collisions). For about 1 million routes it does not fit in on-chip memory. See D4.
+
+## 4. Gaps and implementation decisions
+
+<!-- The project author must confirm each decision; tick [x] once decided -->
+
+**D1. Exact match vs. longest prefix match**
+As described, ipBF tests **membership of an exact address** and does not define LPM over CIDR prefixes. Using the RouteViews table requires choosing an adaptation:
+- [ ] **(a) Faithful / exact:** insert addresses (e.g. the network address of each prefix) and query the exact IP. Simple, but it does not model real routing.
+- [x] **(b) Expansion to octet boundaries (suggested):** every `/L` prefix is expanded to the next length in {8, 16, 24, 32}; a /19, for example, becomes 32 /24 prefixes. Entries are inserted as an address with the remaining octets zeroed, plus the length. At lookup, the mask is tested at /32, then /24, /16 and /8, running ipBF for each and confirming in the hash table. The first hit is the LPM. This fits ipBF's per-octet structure: the reverse chain already walks exactly the /32, /24, /16 and /8 prefixes. Expansion increases the number of entries, and that number must be measured.
+- [ ] **(c)** One ipBF per prefix length (up to 33 instances). Uses more memory.
+
+**D2. Hash function.**
+- [x] Use MurmurHash3_x86_32 (easy to port to CUDA, same implementation on CPU and GPU) over the key **bytes**: 1 to 4 octets, plus the length under D1(b). Do not hash the dotted string.
+- One shared seed by all 8 filters.
+- Note: i, j, k and ρ all come from the same 32-bit `h`. With prime x, y and z and β = 64 the spread is acceptable, but the distribution of set bits should be checked.
+
+**D3. Dimensions.**
+- [x] Choose primes x, y and z per filter to reach about `c` bits per item (c between 8 and 16, for example), based on each level's number of **distinct** keys.
+- Note: F4 and R4 have **at most 256** possible keys, and F3 and R3 at most 65,536. With about 1 million entries, F4 and R4 will likely **saturate** (always "yes") and filter almost nothing. Measure and discuss in the report.
+
+**D4. Resolution hash table.**
+- [x] Open addressing (linear probing) in a flat array, with key `(address, length)` and value next hop (origin ASN). The **same structure** on CPU and GPU so the comparison is fair (no `std::unordered_map` in the serial version only).
+
+**D5. Correctness.**
+- [x] Ground truth from an independent exact LPM (hash per length or a trie) to count filter false positives and to guarantee the final answer (after the table) matches in 100% of cases.
+
+## 5. Serial vs. CUDA
+
+- **Serial (CPU):** a loop over the queries implementing sections 1 and 2 with the decisions in section 4. This is the comparison baseline.
+- **CUDA:** one thread per query, with the same hash function, parameters and memory layout. Filters and table are built on the CPU and copied to the GPU once.
+- **GPU memory:** the large filters (F1/R1, F2/R2) and the table live in global memory with random access. The 1050 Ti's L2 is only 1 MiB.
+- **Possible optimized variant** (document it as a deviation from the paper if used): F3/R3 (65,536 bits = 8 KiB) and F4/R4 (256 bits) fit **whole and exact** in shared or constant memory.
+- Metrics and measurement protocol: see `docs/PROPOSAL.md`, section 5.
