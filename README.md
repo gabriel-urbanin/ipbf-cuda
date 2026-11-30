@@ -1,4 +1,4 @@
-# APCP project: IP Lookup via 3D Bloom Filter (CUDA)
+# ipBF-CUDA: IP Lookup via 3D Bloom Filter in the GPU
 
 Environment: i7-8750H · 8 GB RAM · **GTX 1050 Ti (Pascal, CC 6.1)** · Windows + WSL2.
 
