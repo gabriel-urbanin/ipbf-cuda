@@ -104,10 +104,23 @@ make stats      # instrumented build with software counters (docs/MEASUREMENT.md
 | `--unique-ids` | use the prefix index as next hop, so "identical" means "same prefix matched" | off |
 | `--gpu` | time the CUDA kernel (v1) instead of the serial ipBF: H2D, kernel, D2H and total (CSV version `v1`) | off |
 | `--threads-per-block N` | threads per block for `--gpu` | 256 |
+| `--prefix-sample K` | keep one prefix in K (smaller routing table, for the size sweeps) | 1 |
+| `--facts-csv PATH` | append counters, per-filter sizes and occupancy in long format | off |
 | `--time-truth` | time the ground-truth trie instead of the serial ipBF (CSV version `trie`) | off |
 | `--selftest` | run the built-in tests and exit | |
 
-Commit before recording results: the CSV's `git_commit` column gets a `-dirty` suffix when tracked files have uncommitted changes.
+With `make stats`, `--gpu` also runs the instrumented kernel: it checks that the GPU counters equal the CPU's and prints the average number of active threads per warp at every stage (divergence).
+
+Sweeps and figures:
+
+```bash
+python3 scripts/sweep.py all --dry-run   # list the grid and what is already done
+python3 scripts/sweep.py all             # run it (resumable; about 40 minutes; keep the machine idle)
+make plots                               # results/plots/*.pdf and .png from the CSVs
+make ptxas                               # registers and shared memory per kernel
+```
+
+Commit before recording results: the CSV's `git_commit` column follows `src/` and the `Makefile`, and gets a `-dirty` suffix when either has uncommitted changes.
 
 ## 5. Profiling
 
@@ -179,7 +192,8 @@ src/io.cuh               prefix and query loaders
 src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
 scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_profile.sh (nvprof on Windows);
                          patch_cuda_glibc.sh (patches CUDA headers for glibc 2.41+)
-scripts/plots/           plotting scripts (CSV -> figures)
+scripts/sweep.py         resumable runner for the measurement sweeps
+scripts/plots/           plotting scripts (CSV -> results/plots/, not versioned)
 data/                    raw and processed data (not versioned)
 results/                 experiment CSVs
 latex/                   final report (Brazilian Portuguese, one .tex per section; not versioned)

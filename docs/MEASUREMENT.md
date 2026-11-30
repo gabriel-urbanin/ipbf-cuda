@@ -57,7 +57,7 @@ All instrumentation is behind `#ifdef IPBF_STATS`, so the release kernel is unch
 - `exit_level[round]`: per round, histogram of where the chains stopped (rejected at F1…F4, at R1…R4, or passed all);
 - `rounds`: histogram of the round where each lookup ended (confirmed at /32, /24, /16, /8, or no route);
 - `table_probes` and `table_hits`: hash-table probes and confirmed matches; the FP rate is `(filter passes − true matches) / filter passes`;
-- `active_lanes[level]`: at each filter level, `__popc(__activemask())` summed per warp (counted once per warp, by its first active lane), plus the number of warps that reached that level. Their ratio is the average number of active lanes, which is the divergence measure.
+- `active_lanes[round][stage]` and `warp_visits[round][stage]` (GPU only; stage = one of the eight filter tests or the table probe): `__popc(__activemask())` summed per warp, counted once per warp by its first active lane, and the number of warps that executed that stage. Their ratio is the average number of active lanes, which is the divergence measure.
 
 Aggregate counts in shared memory per block, then with one `atomicAdd` per block to global memory, and print or save them at the end. These counters are the substitute for `branch_efficiency`, `warp_execution_efficiency` and `gld_transactions_per_request`.
 
@@ -72,3 +72,49 @@ git_commit,driver,timestamp
 ```
 
 `mlookups_s` is always **end to end** (batch size ÷ `total_ms`), for the serial version and for the kernels alike; kernel-only throughput follows from `kernel_ms`. `eff_gbs` is filled at analysis time, because the bytes-per-lookup average comes from the counters of the stats build. `num_entries` is the entry count after prefix expansion. The per-filter primes x, y, z follow from `bits_per_item` and are printed by the program, not stored per row. Fields that don't apply to an experiment stay empty. `git_commit` identifies the code: the short hash of the last commit that changed `src/` or the `Makefile`, plus `-dirty` when either has uncommitted changes (commit code before recording results; commits that only touch docs, scripts or results keep the tag), and `driver` from `nvidia-smi --query-gpu=driver_version --format=csv,noheader`.
+
+## 7. Sweeps, the facts file and the figures
+
+### Runner
+
+`python3 scripts/sweep.py {e1,e3,e3b,e4,e5,all}` runs the sweeps and appends to `results/<experiment>.csv`. It is resumable: each finished point is logged in `results/sweep_manifest.jsonl` with the code tag, and points already logged for the current tag are skipped. `--dry-run` lists the grid, `--budget S` stops cleanly before starting a new point after S seconds. It refuses to run when `src/` or the `Makefile` has uncommitted changes. Run nothing else on the machine meanwhile.
+
+| Sweep | Grid | Runs per point |
+|---|---|---|
+| `e5` | threads per block 64, 128, 256, 512, 1024 | v1 |
+| `e1` | batch 10^4, 3·10^4, 10^5, 3·10^5, 10^6, 3·10^6, 10^7 | v1, serial, trie, back to back |
+| `e3` | bits per item 1/16 … 64 (factors of 2) | v1 at 10^7, serial at 10^6, counters |
+| `e3b` | `--prefix-sample` 1, 4, 16, 64, 256, 1024 at c = 16 | v1 at 10^7, serial at 10^6, counters |
+| `e4` | defaults | counters |
+
+### E3 needs E3b
+
+Shrinking the filters (E3) also raises the false-positive rate, so every lookup does more table probes, and the table never fits in cache. E3 therefore answers "which filter size is fastest overall", not "is the kernel memory-bound". E3b shrinks the routing table itself (`--prefix-sample K` keeps one prefix in K), so filters and table shrink together. The analysis divides kernel time by the number of warp-stage executions (`warp_visits`) and serial time by the number of memory reads, both taken from the counters of the same configuration.
+
+### Facts file (`--facts-csv`)
+
+Long format, one value per row, for everything that is not one number per run:
+
+```
+experiment,version,workload,batch_size,threads_per_block,bits_per_item,load_factor,num_entries,
+fact,round,filter,value,git_commit,timestamp
+```
+
+`round` is 0..3 for /32, /24, /16, /8 (4 = no route in `rounds`); `filter` is 0..7 for F1..F4, R1..R4, and 8 for "passed all eight" (`exit_level`) or the table-probe stage (`active_lanes`, `warp_visits`). Both are empty when they do not apply.
+
+| Fact | Meaning | Written by |
+|---|---|---|
+| `filters_tested`, `exit_level`, `rounds`, `filter_passes`, `table_probes`, `table_hits` | the counters of §5; `version` says whether they come from the CPU (`serial`) or the kernel (`v1`) | stats build |
+| `active_lanes`, `warp_visits` | per round and stage: active threads summed over the warps that executed the stage, and the number of those warps | stats build with `--gpu` |
+| `lanes_consistent` | 1 when the lanes of every stage add up to the lookups that reached it | stats build with `--gpu` |
+| `filter_distinct_keys`, `filter_words`, `filter_bits_set` | per filter | both builds |
+| `num_prefixes`, `table_capacity`, `table_bytes`, `filter_bytes`, `no_route` | per run | both builds |
+| `occupancy_blocks_per_sm`, `occupancy_fraction` | from `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | release build with `--gpu` |
+
+### Checks built into the instrumented GPU run
+
+The stats build with `--gpu` exits with an error unless (1) the kernel output matches the ground truth, (2) every counter that also exists on the CPU is equal to the CPU's, and (3) the active lanes attributed to each stage add up to the lookups that reached it. Check 3 holds only if all active threads of a warp are at the same round and filter when the probe runs, which is what makes a per-stage divergence table meaningful.
+
+### Figures
+
+`make plots` regenerates `results/plots/*.pdf` and `.png` from the CSVs (the folder is not versioned). Scripts are in `scripts/plots/`, labels are in Portuguese for the report. Rules they follow: one y-scale per panel (a second measure gets its own panel), the two workloads side by side, colours fixed per version (v1 blue, serial orange, trie aqua).

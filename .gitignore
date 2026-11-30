@@ -35,3 +35,6 @@ CLAUDE.local.md
 
 # papers (copyrighted; keep local only)
 docs/ref/*.pdf
+
+# figures are regenerated from the CSVs by `make plots`
+results/plots/
