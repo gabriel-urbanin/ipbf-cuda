@@ -177,5 +177,5 @@ scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_prof
 scripts/plots/           plotting scripts (CSV -> figures)
 data/                    raw and processed data (not versioned)
 results/                 experiment CSVs
-latex/                   final report (Brazilian Portuguese, one .tex per section)
+latex/                   final report (Brazilian Portuguese, one .tex per section; not versioned)
 ```

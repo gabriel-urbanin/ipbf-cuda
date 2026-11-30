@@ -696,14 +696,14 @@ round         F1         F2         F3         F4         R1         R2         
 
 A taxa de falsos positivos do conjunto dos oito filtros é muito baixa, mas **não é zero**: o "impraticável" do artigo vira "raro" quando se mede. E nenhum desses falsos positivos mudou uma resposta, porque a tabela conferiu todos.
 
-**Tempo (medição preliminar).** Mediana de 30 execuções depois de 3 aquecimentos, com 10 milhões de consultas:
+**Tempo.** Base serial registrada em `results/e1.csv`: mediana de 30 execuções depois de 3 aquecimentos, com 10 milhões de consultas e a máquina sem outros programas em uso.
 
 | Carga | Mediana | IQR | Vazão |
 |---|---|---|---|
-| synthetic | 4.794 ms | 1.101 ms | 2,09 Mlookups/s |
-| random | 6.885 ms | 891 ms | 1,45 Mlookups/s |
+| synthetic | 6.775 ms | 657 ms | 1,48 Mlookups/s |
+| random | 6.338 ms | 961 ms | 1,58 Mlookups/s |
 
-O IQR está alto (13% a 23% da mediana), sinal de que a máquina não estava ociosa durante a medição. Antes de usar esses números no relatório, repita com o notebook na tomada e sem outros programas rodando.
+O IQR é alto (10% a 15% da mediana) mesmo com a máquina ociosa. Olhando as 30 execuções em ordem, o tempo alterna entre dois patamares (cerca de 5,65 s e 6,8 s na synthetic) em ciclos de uns 50 segundos. A causa mais provável é o controle de energia e temperatura do notebook, que muda a frequência do processador; isso ainda não foi testado. Uma medição anterior, no mesmo dia, deu mediana de 4,8 s na synthetic. Por isso o *speedup* de cada versão em GPU deve ser calculado contra uma base serial medida **na mesma sessão**.
 
 ---
 

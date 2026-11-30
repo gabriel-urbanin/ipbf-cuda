@@ -25,15 +25,9 @@ core*
 .DS_Store
 *:Zone.Identifier
 
-# LaTeX build outputs
-latex/*.aux
-latex/*.log
-latex/*.out
-latex/*.toc
-latex/*.fls
-latex/*.fdb_latexmk
-latex/*.synctex.gz
-latex/*.pdf
+# final report: kept local, not versioned (only the folder is tracked)
+latex/*
+!latex/.gitkeep
 
 # Claude Code (personal preferences)
 CLAUDE.local.md
