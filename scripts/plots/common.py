@@ -100,7 +100,8 @@ def panels(ncols=2, nrows=1, width=7.2, height=2.9, **kw):
 
 def save(fig, name):
     os.makedirs(OUT, exist_ok=True)
-    fig.savefig(os.path.join(OUT, name + ".pdf"))
+    # No creation date in the PDF, so regenerating a figure from the same data gives the same file.
+    fig.savefig(os.path.join(OUT, name + ".pdf"), metadata={"CreationDate": None})
     fig.savefig(os.path.join(OUT, name + ".png"))
     plt.close(fig)
     print("wrote", os.path.join("results", "plots", name + ".pdf"))
