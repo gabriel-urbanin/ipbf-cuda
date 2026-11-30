@@ -6,7 +6,7 @@ Este guia explica, sem pressa, tudo o que você precisa saber para entender a ve
 
 Os termos técnicos ficam em inglês (*hash*, *next hop*, *prefix*, *false positive*), porque é assim que aparecem no código e nos outros documentos. A especificação formal continua em [ipBF.md](ipBF.md). Este guia é a versão "conversada" dela.
 
-**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
+**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU e a seção 13 mostra o que as medições dela ensinam. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
 
 ---
 
@@ -926,7 +926,127 @@ Na CPU, ler fora de um vetor costuma derrubar o programa na hora. Na GPU, muitas
 
 ---
 
-## 13. Glossário
+## 13. O que as medições dizem sobre a v1
+
+A v1 é rápida, mas *por que* ela leva 87 ms e não 40? Antes de otimizar, medimos. Esta seção mostra cada experimento, como ler o gráfico e o que ele ensina. As figuras ficam em `results/plots/` e são geradas com `make plots`.
+
+### 13.1 Como as medições foram feitas
+
+Um script (`scripts/sweep.py`) roda o programa muitas vezes, mudando uma coisa de cada vez: o tamanho do lote, o tamanho do bloco, o tamanho dos filtros, o tamanho da tabela. Foram 156 configurações, cada uma com 30 repetições, com a máquina parada.
+
+Além do tempo, usamos os **contadores dentro do kernel**. O kernel instrumentado conta, para cada etapa da consulta, quantas threads chegaram ali. Duas conferências dão confiança nesses números:
+
+- os contadores da GPU são **idênticos** aos da CPU (as mesmas consultas, o mesmo código);
+- em cada etapa, as threads ativas somadas batem com o número de consultas que chegaram àquela etapa.
+
+### 13.2 Tamanho do lote (E1): a GPU precisa de volume
+
+![Vazão por tamanho de lote](../results/plots/e1_vazao.png)
+
+- As linhas da **CPU são planas**: 1,4 a 1,6 milhão de consultas por segundo na versão serial, não importa o tamanho do lote.
+- A linha tracejada (só o kernel) também é quase plana, acima de 100 milhões por segundo. A placa trabalha no mesmo ritmo com lotes pequenos ou grandes.
+- A linha cheia da v1 (ponta a ponta) **sobe com o lote**: de 26 milhões por segundo com 10 mil consultas para mais de 80 milhões com 10 milhões.
+
+O motivo está na figura seguinte. Usar a GPU tem um custo fixo (chamar o kernel, iniciar as cópias, esperar) de alguns décimos de milissegundo. Num lote de 10 mil consultas, o kernel em si é só um quarto do tempo. Num lote de 10 milhões, é quase três quartos.
+
+![Divisão do tempo](../results/plots/e6_etapas.png)
+
+| Lote | Ganho sobre a serial (synthetic / random) | Ganho sobre a trie |
+|---|---|---|
+| 10 mil | 17 / 10 vezes | 11 / 3 vezes |
+| 1 milhão | 54 / 51 vezes | 39 / 19 vezes |
+| 10 milhões | 60 / 67 vezes | 42 / 24 vezes |
+
+**Lição:** a GPU vale a pena já com lotes pequenos, mas só mostra tudo o que pode com lotes grandes. E um quarto do tempo, no lote grande, são cópias: é o alvo da v5.
+
+### 13.3 Tamanho do bloco (E5): não faz diferença
+
+![Tempo por tamanho de bloco](../results/plots/e5_bloco.png)
+
+De 64 a 1.024 threads por bloco, o kernel leva de 86 a 88 ms na `synthetic`. A linha é reta.
+
+A explicação é a **ocupação**: quantas threads a placa mantém em execução ao mesmo tempo. Cada multiprocessador da GTX 1050 Ti comporta 2.048 threads. O kernel da v1 usa poucos registradores (28 por thread), então a placa consegue encher essas 2.048 vagas com qualquer tamanho de bloco: 32 blocos de 64, ou 2 blocos de 1.024. A ocupação já é de 100%.
+
+**Lição:** a etapa v4 do plano (ajustar bloco e ocupação) não tem o que ganhar na v1. Fica registrada como "medido, sem efeito".
+
+### 13.4 Divergência (E4): metade do warp fica parada
+
+![Threads ativas por etapa](../results/plots/e4_threads_ativas.png)
+
+Cada quadrado é uma etapa da consulta (um filtro, ou a tabela) numa rodada. O número é quantas das 32 threads de um warp estão trabalhando ali, em média.
+
+- **`synthetic`:** a rodada /24 fica quase toda em 31,6. Como quase todas as consultas acham a rota na /24, as 32 threads andam juntas. Média geral: 22 de 32 (70%).
+- **`random`:** depois do F1, sobram 10 a 14 threads por warp. As consultas se espalham. Média geral: 10,7 de 32 (**33%**).
+
+Um detalhe que custa caro: na rodada /32, o F1 rejeita 94% das consultas, e sobram em média **2 threads** por warp para o F2. Mas 86% dos warps ainda têm pelo menos uma thread ali. O warp inteiro executa aquela etapa por causa de 2 threads.
+
+![Onde as rodadas param](../results/plots/e4_saidas.png)
+
+### 13.5 Tamanho dos filtros (E3): filtros menores são mais rápidos
+
+![Efeito do tamanho dos filtros](../results/plots/e3_filtros.png)
+
+Variamos os bits por item de 1/16 a 64, o que leva os filtros de 0,2 MiB a 110 MiB.
+
+- **Na GPU (linha azul), quanto menor o filtro, mais rápido.** Na `synthetic` o kernel cai de 87 ms (padrão, 16 bits) para 39 ms com filtros minúsculos, mesmo com **36% de falsos positivos**.
+- **Na CPU (linha laranja) existe um meio-termo:** o melhor ponto é 2 bits por item, com os filtros em 3,5 MiB, cabendo na cache L3.
+
+Isso parece contraditório: um filtro que erra muito não deveria ser pior? Lembre do que cada erro custa. Um falso positivo custa uma visita à tabela, cerca de 2 leituras. Um filtro preciso custa leituras em três filtros enormes (F1, R1 e R2), que nunca estão na cache. Na carga `synthetic`, o filtro preciso faz cerca de 5,5 leituras "caras" por consulta; o filtro inútil faz cerca de 3, todas na tabela.
+
+**Lição:** com 16 bits por item, os filtros são grandes demais para esta placa. O valor de `c` passa a ser uma escolha a fazer com dados, e não um número fixo.
+
+### 13.6 Encolhendo tudo (E3b): o que é memória e o que é conta
+
+O E3 mistura duas coisas (tamanho e falsos positivos). Para separar, encolhemos a **tabela de rotas inteira**: ficamos com 1 prefixo em cada 4, 16, 64, 256, 1.024. Filtros e tabela encolhem juntos, até caberem com folga na cache.
+
+![Custo por etapa conforme a memória total](../results/plots/e3b_memoria.png)
+
+O gráfico de cima mostra quanto tempo a GPU gasta por **etapa de warp** (um warp executando um teste de filtro).
+
+- Enquanto a estrutura é pequena, o custo fica em **5 nanossegundos**, e não muda com o tamanho. É o custo das contas: um hash, três divisões e um desvio, para o warp inteiro.
+- No tamanho real, sobe para 8 ns na `random` e 19 ns na `synthetic`. A diferença é a memória.
+
+Com isso dá para dividir o tempo do kernel:
+
+| Carga | Tempo do kernel | Parte das contas (5,2 ns por etapa) | Parte da memória |
+|---|---|---|---|
+| synthetic | 87 ms | 27% | 73% |
+| random | 72 ms | 63% | 37% |
+
+Essa divisão supõe que o custo das contas, medido com a tabela pequena, é o mesmo com a tabela grande. É uma boa aproximação, não uma medida direta.
+
+Uma surpresa: o custo não sobe quando a estrutura passa de 1 MiB, o tamanho da cache L2. Ele só sobe acima de umas dezenas de MiB. A placa tem milhares de threads em andamento ao mesmo tempo, e enquanto umas esperam a memória, outras fazem contas. A espera fica escondida até certo ponto.
+
+O gráfico de baixo é a CPU: 13 ns por leitura quando tudo cabe na cache, 65 a 73 ns no tamanho real. Na versão serial, cerca de **80% do tempo é espera por memória**. Isso responde a uma das hipóteses da seção 10.1 sobre por que ela perde para a trie.
+
+### 13.7 Falsos positivos (E7): três filtros, não oito
+
+![Falsos positivos medidos e estimados](../results/plots/e7_falsos_positivos.png)
+
+A linha azul é a chance, medida, de uma chave ausente passar pelos oito filtros na rodada /24. A laranja é uma estimativa que considera **só F1, R1 e R2**. A verde é a estimativa "oito filtros independentes".
+
+A medida acompanha a linha laranja em todos os tamanhos e fica várias ordens de grandeza acima da verde. É a confirmação, agora com 11 pontos, do que a seção 10.1 mostrava com um: na prática, o ipBF filtra como três filtros.
+
+### 13.8 Largura de banda (E2)
+
+![Largura de banda efetiva](../results/plots/e2_banda.png)
+
+O kernel pede cerca de 11 a 12 GB/s de dados. Mesmo supondo que cada leitura traz um bloco inteiro de 32 bytes, são 40 a 42 GB/s, menos da metade dos 92 GB/s que a placa entrega. **A v1 não está no limite de largura de banda.**
+
+### 13.9 Resumo: onde vale a pena mexer
+
+| Ideia | O que os dados dizem |
+|---|---|
+| Escolher melhor o `c` (bits por item) | Ganho imediato, sem mudar código: com `c = 2` o kernel fica 18% a 25% mais rápido, com 0,4% a 3% de falsos positivos. |
+| Executar menos etapas (v3) | As contas são 63% do tempo na `random`. F2, F3 e F4 nunca rejeitam nada nas rodadas /24, /16 e /8, e são cerca de 30% das etapas executadas. Pular essas etapas é um desvio do artigo, e a decisão é sua. |
+| Contas mais baratas (v3) | Cada etapa faz três divisões com divisor variável, uma operação lenta na GPU. Dá para trocar por multiplicações que dão o mesmo resultado. |
+| Menos leituras caras (v2 e v3) | A memória é 73% do tempo na `synthetic`. As leituras caras são F1, R1, R2 e a tabela. |
+| Tamanho de bloco e ocupação (v4) | Sem efeito: a ocupação já é de 100%. |
+| Cópias (v5) | 28% do tempo de ponta a ponta no lote de 10 milhões. |
+
+---
+
+## 14. Glossário
 
 | Termo | Significado |
 |---|---|
@@ -955,6 +1075,7 @@ Na CPU, ler fora de um vetor costuma derrubar o programa na hora. Na GPU, muitas
 | **Máscara** | operação que zera os bits depois do prefixo. |
 | ***Next hop*** | para onde o roteador manda o pacote. |
 | **`NO_ROUTE`** | `0xFFFFFFFF`, a resposta para "nenhum prefixo cobre este IP". |
+| **Ocupação** | fração das vagas de thread de um multiprocessador da GPU que o kernel consegue preencher. |
 | **Octeto** | um dos quatro grupos de 8 bits do endereço IPv4. |
 | **Prefixo** | os primeiros `L` bits de um endereço. Identifica um bloco. |
 | ***Probe*** | cada escaninho visitado numa busca na tabela. |
@@ -968,7 +1089,7 @@ Na CPU, ler fora de um vetor costuma derrubar o programa na hora. Na GPU, muitas
 
 ---
 
-## 14. Perguntas de revisão
+## 15. Perguntas de revisão
 
 Tente responder antes de abrir cada resposta.
 
@@ -1075,4 +1196,25 @@ Não. O kernel chama a mesma `ipbf_lookup` da versão serial, que é compilada p
 <details><summary>Resposta</summary>
 
 Porque na GPU os IPs precisam ser copiados para a placa e os resultados copiados de volta, e esse custo não existe na versão serial. Ignorá-lo faria a GPU parecer melhor do que ela é para quem usa o programa.
+</details>
+
+**16.** O kernel ficou mais rápido com filtros que erram 36% das vezes. Como isso é possível?
+
+<details><summary>Resposta</summary>
+
+Porque o custo que importa são as leituras fora da cache. Um falso positivo custa uma visita à tabela (cerca de 2 leituras). Um filtro preciso exige ler três filtros grandes, que não cabem na cache da placa. Com filtros minúsculos, as leituras de filtro ficam baratas, e a consulta faz menos leituras caras no total.
+</details>
+
+**17.** O tamanho do bloco não mudou o tempo do kernel. O que isso indica?
+
+<details><summary>Resposta</summary>
+
+Que a ocupação já era máxima com qualquer tamanho. O kernel usa poucos registradores, então a placa preenche todas as 2.048 vagas de thread de cada multiprocessador com blocos de 64 ou de 1.024.
+</details>
+
+**18.** Por que encolher a tabela inteira (E3b) diz mais sobre memória do que encolher só os filtros (E3)?
+
+<details><summary>Resposta</summary>
+
+Porque encolher só os filtros muda também a taxa de falsos positivos, e a tabela continua grande demais para a cache. Encolhendo tudo junto, sobra apenas o custo das contas, que pode então ser subtraído do tempo no tamanho real.
 </details>
