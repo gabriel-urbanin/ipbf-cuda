@@ -65,7 +65,7 @@ def main():
         ax.set_title(workload_title(w), loc="left")
     axes[0][0].set_ylabel("Speedup de ponta a ponta")
     axes[0][0].set_ylim(0, top * 1.08)   # shared axis: set once
-    fig.legend(*axes[0][0].get_legend_handles_labels(), loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.17))
+    fig.legend(*axes[0][0].get_legend_handles_labels(), loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.3))
     save(fig, "e1_speedup")
 
     # --- E6: share of the end-to-end time ---
