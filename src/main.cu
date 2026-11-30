@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -43,11 +44,11 @@ static void trie_lookup_all(const LpmTrie& trie, const std::vector<uint32_t>& ip
 #endif
 
 #ifdef IPBF_STATS
-static void print_stats(const LookupStats& st, size_t lookups) {
+static void print_stats(const LookupStats& st, size_t lookups, const char* who) {
     static const char* const round_name[IPBF_NUM_ROUNDS] = {"/32", "/24", "/16", "/8"};
     const double n = static_cast<double>(lookups);
 
-    printf("Software counters (-DIPBF_STATS), %zu lookups\n", lookups);
+    printf("Software counters (-DIPBF_STATS), %s, %zu lookups\n", who, lookups);
     printf("  filters_tested: lookups that reached each filter, per round\n");
     printf("    %-5s", "round");
     for (int f = 0; f < IPBF_NUM_FILTERS; ++f) printf(" %10s", filter_name(f));
@@ -106,6 +107,8 @@ struct Options {
     std::string csv;
     size_t check_truth = 0;       // brute-force check of the trie on N queries
     bool unique_ids = false;
+    size_t prefix_sample = 1;     // keep one prefix in K (1 = all)
+    std::string facts_csv;        // long-format companion file (counters, sizes, occupancy)
     bool time_truth = false;      // time the ground-truth trie instead of the serial ipBF
     bool selftest = false;
     bool gpu = false;             // time the CUDA kernel (v1) instead of the serial ipBF
@@ -127,6 +130,8 @@ static void usage(const char* prog) {
             "  --workload NAME     label for the CSV: synthetic, random, caida\n"
             "  --experiment ID     label for the CSV (E1, E3, ...)\n"
             "  --csv PATH          append one row per timed repetition to PATH\n"
+            "  --facts-csv PATH    append counters, per-filter sizes and occupancy in long format to PATH\n"
+            "  --prefix-sample K   keep only one prefix in K (smaller table; default 1 = all)\n"
             "  --check-truth N     check the ground truth by brute force on N queries\n"
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
@@ -177,6 +182,8 @@ static Options parse_args(int argc, char** argv) {
         else if (a == "--workload") o.workload = value();
         else if (a == "--experiment") o.experiment = value();
         else if (a == "--csv") o.csv = value();
+        else if (a == "--facts-csv") o.facts_csv = value();
+        else if (a == "--prefix-sample") o.prefix_sample = strtoull(value(), nullptr, 0);
         else if (a == "--check-truth") o.check_truth = strtoull(value(), nullptr, 0);
         else if (a == "-h" || a == "--help") { usage(argv[0]); exit(0); }
         else if (!a.empty() && a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); usage(argv[0]); exit(1); }
@@ -187,9 +194,112 @@ static Options parse_args(int argc, char** argv) {
     if (!o.selftest && positional < 2) { usage(argv[0]); exit(1); }
     if (o.reps < 1 || o.warmup < 0) { fprintf(stderr, "--reps must be >= 1 and --warmup >= 0\n"); exit(1); }
     if (o.threads_per_block < 1 || o.threads_per_block > 1024) { fprintf(stderr, "--threads-per-block must be 1..1024\n"); exit(1); }
+    if (o.prefix_sample < 1) { fprintf(stderr, "--prefix-sample must be >= 1\n"); exit(1); }
     if (o.gpu && o.time_truth) { fprintf(stderr, "--gpu and --time-truth are exclusive\n"); exit(1); }
     return o;
 }
+
+#ifdef IPBF_STATS
+// Writes every counter of `st` as facts. The divergence counters exist only for GPU runs.
+static void write_counter_facts(FactsWriter& fw, const LookupStats& st, bool with_lanes) {
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        for (int f = 0; f < IPBF_NUM_FILTERS; ++f)
+            fw.write("filters_tested", r, f, static_cast<double>(st.filters_tested[r][f]));
+        for (int f = 0; f <= IPBF_NUM_FILTERS; ++f) fw.write("exit_level", r, f, static_cast<double>(st.exit_level[r][f]));
+    }
+    for (int r = 0; r <= IPBF_NUM_ROUNDS; ++r) fw.write("rounds", r, -1, static_cast<double>(st.rounds[r]));
+    fw.write("filter_passes", -1, -1, static_cast<double>(st.filter_passes));
+    fw.write("table_probes", -1, -1, static_cast<double>(st.table_probes));
+    fw.write("table_hits", -1, -1, static_cast<double>(st.table_hits));
+    if (!with_lanes) return;
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        for (int g = 0; g < IPBF_NUM_STAGES; ++g) {
+            fw.write("active_lanes", r, g, static_cast<double>(st.active_lanes[r][g]));
+            fw.write("warp_visits", r, g, static_cast<double>(st.warp_visits[r][g]));
+        }
+    }
+}
+
+// Instrumented GPU run (experiment E4): same batch through the counting
+// kernel. The result is validated, and the counters are cross-checked in two
+// ways before they are trusted:
+//  1. every counter that also exists on the CPU must be equal to the CPU's
+//     (same lookups, same code);
+//  2. the active lanes attributed to a stage must add up to the lookups that
+//     reached it, which holds only if the active threads of a warp are all at
+//     the same round and filter when the probe runs.
+static int run_v1_stats(const Options& opt, const IpbfIndex& index, const std::vector<uint32_t>& queries,
+                        const std::vector<uint32_t>& truth, const LookupStats& cpu, const CsvRow& row) {
+    static const char* const round_name[IPBF_NUM_ROUNDS] = {"/32", "/24", "/16", "/8"};
+    const size_t n = queries.size();
+    if (n > 0x7FFFFFFFull) { fprintf(stderr, "batch too large for one kernel launch\n"); return 1; }
+    const DeviceIndex device(index);
+    GpuRun gpu(n, opt.threads_per_block);
+    std::vector<uint32_t> out(n, 0u);
+    const LookupStats g = gpu.run_stats(device, queries.data(), out.data());
+
+    size_t mismatches = 0;
+    for (size_t q = 0; q < n; ++q) mismatches += out[q] != truth[q];
+    printf("Validation: GPU v1 (stats kernel) vs ground truth: %zu / %zu identical | %d threads per block\n",
+           n - mismatches, n, opt.threads_per_block);
+    if (mismatches) { fprintf(stderr, "VALIDATION FAILED: %zu mismatch(es)\n", mismatches); return 1; }
+
+    const bool counters_equal = std::memcmp(&g, &cpu, offsetof(LookupStats, active_lanes)) == 0;
+    printf("GPU counters vs CPU counters: %s\n", counters_equal ? "identical" : "DIFFERENT");
+    if (!counters_equal) {
+        print_stats(g, n, "GPU v1");
+        fprintf(stderr, "COUNTER CHECK FAILED: the GPU instrumentation disagrees with the CPU\n");
+        return 1;
+    }
+
+    bool lanes_consistent = true;
+    uint64_t lanes_total = 0, visits_total = 0;
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        for (int s = 0; s < IPBF_NUM_STAGES; ++s) {
+            const uint64_t reached = s < IPBF_NUM_FILTERS ? g.filters_tested[r][s] : g.exit_level[r][IPBF_NUM_FILTERS];
+            if (g.active_lanes[r][s] != reached) lanes_consistent = false;
+            lanes_total += g.active_lanes[r][s];
+            visits_total += g.warp_visits[r][s];
+        }
+    }
+    printf("Divergence (GPU): average active lanes per warp, of 32, at each stage\n");
+    printf("    %-5s", "round");
+    for (int f = 0; f < IPBF_NUM_FILTERS; ++f) printf(" %7s", filter_name(f));
+    printf(" %7s\n", "table");
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        printf("    %-5s", round_name[r]);
+        for (int s = 0; s < IPBF_NUM_STAGES; ++s) {
+            if (g.warp_visits[r][s] == 0) printf(" %7s", "-");
+            else printf(" %7.2f", static_cast<double>(g.active_lanes[r][s]) / static_cast<double>(g.warp_visits[r][s]));
+        }
+        printf("\n");
+    }
+    printf("  warp visits per stage (how many warps executed each stage)\n");
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        printf("    %-5s", round_name[r]);
+        for (int s = 0; s < IPBF_NUM_STAGES; ++s) printf(" %7llu", static_cast<unsigned long long>(g.warp_visits[r][s]));
+        printf("\n");
+    }
+    printf("  overall: %.2f active lanes per warp visit (%.1f%% of 32)\n",
+           visits_total ? static_cast<double>(lanes_total) / static_cast<double>(visits_total) : 0.0,
+           visits_total ? 100.0 * static_cast<double>(lanes_total) / (32.0 * static_cast<double>(visits_total)) : 0.0);
+    printf("Lane attribution check (lanes per stage == lookups that reached it): %s\n",
+           lanes_consistent ? "consistent" : "INCONSISTENT");
+
+    if (!opt.facts_csv.empty()) {
+        FactsWriter fw(opt.facts_csv, row);
+        fw.set_version("v1", opt.threads_per_block);
+        write_counter_facts(fw, g, true);
+        fw.write("lanes_consistent", -1, -1, lanes_consistent ? 1.0 : 0.0);
+    }
+    if (!lanes_consistent) {
+        fprintf(stderr, "LANE CHECK FAILED: active lanes of a warp are not all at the same stage; "
+                        "the per-stage divergence table cannot be trusted\n");
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 #ifndef IPBF_STATS
 // v1: uploads the index once, validates the kernel output against the ground
@@ -201,6 +311,15 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
     const DeviceIndex device(index);
     GpuRun gpu(n, opt.threads_per_block);
     std::vector<uint32_t> out(n, 0u);
+    const Occupancy occ = kernel_occupancy(opt.threads_per_block);
+    printf("Theoretical occupancy: %d block(s) of %d threads per SM = %.0f%% of %d thread slots\n",
+           occ.blocks_per_sm, opt.threads_per_block, 100.0 * occ.fraction, occ.max_threads_per_sm);
+    if (!opt.facts_csv.empty()) {
+        FactsWriter fw(opt.facts_csv, row);
+        fw.set_version("v1", opt.threads_per_block);
+        fw.write("occupancy_blocks_per_sm", -1, -1, occ.blocks_per_sm);
+        fw.write("occupancy_fraction", -1, -1, occ.fraction);
+    }
 
     gpu.run(device, queries.data(), out.data());
     size_t mismatches = 0;
@@ -270,6 +389,14 @@ int main(int argc, char** argv) {
     printf("Prefixes: %zu (from %zu lines) | Queries: %zu | workload: %s\n", prefixes.size(), load_stats.lines,
            queries.size(), opt.workload.c_str());
     if (queries.empty()) { fprintf(stderr, "no queries\n"); return 1; }
+    if (opt.prefix_sample > 1) {
+        // Smaller routing table for the size sweeps. Everything downstream,
+        // ground truth included, is built from the sampled prefixes.
+        std::vector<Prefix> kept;
+        for (size_t i = 0; i < prefixes.size(); i += opt.prefix_sample) kept.push_back(prefixes[i]);
+        prefixes.swap(kept);
+        printf("--prefix-sample %zu: %zu prefixes kept\n", opt.prefix_sample, prefixes.size());
+    }
     if (opt.unique_ids) {
         for (size_t i = 0; i < prefixes.size(); ++i) prefixes[i].next_hop = static_cast<uint32_t>(i);
         printf("--unique-ids: next hops replaced by prefix indices\n");
@@ -347,17 +474,38 @@ int main(int argc, char** argv) {
     row.num_entries = index.num_entries;
     row.filter_bytes = index.filter_bytes();
 
+    if (opt.gpu) row.version = "v1";
+    if (!opt.facts_csv.empty()) {
+        // Sizes that the plots and the false-positive estimates need.
+        FactsWriter fw(opt.facts_csv, row);
+        fw.write("num_prefixes", -1, -1, static_cast<double>(prefixes.size()));
+        fw.write("table_capacity", -1, -1, static_cast<double>(index.table.size()));
+        fw.write("table_bytes", -1, -1, static_cast<double>(index.table_bytes()));
+        fw.write("filter_bytes", -1, -1, static_cast<double>(index.filter_bytes()));
+        fw.write("no_route", -1, -1, static_cast<double>(no_route));
+        for (int f = 0; f < IPBF_NUM_FILTERS; ++f) {
+            fw.write("filter_distinct_keys", -1, f, static_cast<double>(index.info[f].distinct_keys));
+            fw.write("filter_words", -1, f, static_cast<double>(index.info[f].words));
+            fw.write("filter_bits_set", -1, f, static_cast<double>(index.info[f].bits_set));
+        }
+    }
+    row.version = "serial";
+
 #ifdef IPBF_STATS
     // 5a. Instrumented build: counters only, never timings.
-    print_stats(stats, queries.size());
+    print_stats(stats, queries.size(), "serial");
     printf("Stats build: timings are not measured (use `make` for timing).\n");
-    if (opt.gpu) printf("--gpu ignored: the stats build has no GPU counters yet (experiment E4).\n");
+    if (!opt.facts_csv.empty()) {
+        FactsWriter fw(opt.facts_csv, row);
+        write_counter_facts(fw, stats, false);
+    }
     if (!opt.csv.empty()) {
         const uint64_t false_pos = stats.filter_passes - stats.table_hits;
         row.fp_rate = stats.filter_passes ? static_cast<double>(false_pos) / static_cast<double>(stats.filter_passes) : 0.0;
         row.probes_per_lookup = static_cast<double>(stats.table_probes) / static_cast<double>(queries.size());
         CsvWriter(opt.csv).write(row);
     }
+    if (opt.gpu) return run_v1_stats(opt, index, queries, truth, stats, row);
 #else
     // 5b. Release build: warm-ups, then timed repetitions (median and IQR).
     if (opt.gpu) return run_v1(opt, index, queries, truth, row);

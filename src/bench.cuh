@@ -77,6 +77,27 @@ inline std::string first_line_of(const char* command) {
     return out;
 }
 
+// Identifies the code a result was produced by: the short hash of the last
+// commit that changed src/ or the Makefile, plus "-dirty" when either has
+// uncommitted changes (new files included). Commits that only touch docs,
+// scripts or results do not change the tag, so a long sweep keeps one tag.
+inline std::string git_commit_tag() {
+    std::string tag = first_line_of("git log -1 --format=%h --abbrev=7 -- \":(top)src\" \":(top)Makefile\""
+                                    IPBF_NO_STDERR);
+    if (!tag.empty() &&
+        !first_line_of("git status --porcelain --untracked-files=all -- \":(top)src\" \":(top)Makefile\""
+                       IPBF_NO_STDERR).empty())
+        tag += "-dirty";
+    return tag;
+}
+
+inline std::string timestamp_now() {
+    char ts[32];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S", std::localtime(&now));
+    return ts;
+}
+
 // One row of results/*.csv. Numeric fields left at their default are written empty.
 struct CsvRow {
     static constexpr double NA = std::numeric_limits<double>::quiet_NaN();
@@ -102,20 +123,9 @@ public:
                   "num_entries,filter_bytes,rep,h2d_ms,kernel_ms,d2h_ms,total_ms,mlookups_s,eff_gbs,"
                   "fp_rate,probes_per_lookup,git_commit,driver,timestamp\n", f_);
         }
-        // Short commit hash, with "-dirty" when tracked files outside results/
-        // have uncommitted changes, so a row is never attributed to code it was
-        // not built from. results/ is excluded because this file is tracked and
-        // appending to it must not mark the next run as dirty.
-        git_commit_ = first_line_of("git rev-parse --short=7 HEAD" IPBF_NO_STDERR);
-        if (!git_commit_.empty() &&
-            !first_line_of("git status --porcelain --untracked-files=no -- \":(top)\" \":(top,exclude)results\""
-                           IPBF_NO_STDERR).empty())
-            git_commit_ += "-dirty";
+        git_commit_ = git_commit_tag();
         driver_ = first_line_of("nvidia-smi --query-gpu=driver_version --format=csv,noheader" IPBF_NO_STDERR);
-        char ts[32];
-        const std::time_t now = std::time(nullptr);
-        std::strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S", std::localtime(&now));
-        timestamp_ = ts;
+        timestamp_ = timestamp_now();
     }
     ~CsvWriter() { if (f_) fclose(f_); }
     CsvWriter(const CsvWriter&) = delete;
@@ -139,4 +149,50 @@ private:
 
     FILE* f_ = nullptr;
     std::string git_commit_, driver_, timestamp_;
+};
+
+// Long-format companion file ("facts") for everything that is not one number
+// per run: the software counters, per-filter sizes, occupancy. One row per
+// value, identified by the run configuration, a fact name and, when they
+// apply, a round and a filter (or stage) index. Schema in docs/MEASUREMENT.md.
+class FactsWriter {
+public:
+    // Takes the run configuration from a CsvRow so both files agree.
+    FactsWriter(const std::string& path, const CsvRow& run) : run_(run) {
+        f_ = fopen(path.c_str(), "a");
+        if (!f_) { fprintf(stderr, "Could not open %s for writing\n", path.c_str()); exit(1); }
+        fseek(f_, 0, SEEK_END);
+        if (ftell(f_) == 0) {
+            fputs("experiment,version,workload,batch_size,threads_per_block,bits_per_item,load_factor,"
+                  "num_entries,fact,round,filter,value,git_commit,timestamp\n", f_);
+        }
+        git_commit_ = git_commit_tag();
+        timestamp_ = timestamp_now();
+    }
+    ~FactsWriter() { if (f_) fclose(f_); }
+    FactsWriter(const FactsWriter&) = delete;
+    FactsWriter& operator=(const FactsWriter&) = delete;
+
+    void set_version(const std::string& version, int threads_per_block = -1) {
+        run_.version = version;
+        run_.threads_per_block = threads_per_block;
+    }
+
+    // round / filter < 0 means "does not apply" and is written empty.
+    void write(const char* fact, int round, int filter, double value) {
+        fprintf(f_, "%s,%s,%s,%zu,", run_.experiment.c_str(), run_.version.c_str(), run_.workload.c_str(),
+                run_.batch_size);
+        if (run_.threads_per_block < 0) fputc(',', f_); else fprintf(f_, "%d,", run_.threads_per_block);
+        if (std::isnan(run_.bits_per_item)) fputc(',', f_); else fprintf(f_, "%.6g,", run_.bits_per_item);
+        if (std::isnan(run_.load_factor)) fputc(',', f_); else fprintf(f_, "%.6g,", run_.load_factor);
+        fprintf(f_, "%zu,%s,", run_.num_entries, fact);
+        if (round < 0) fputc(',', f_); else fprintf(f_, "%d,", round);
+        if (filter < 0) fputc(',', f_); else fprintf(f_, "%d,", filter);
+        fprintf(f_, "%.15g,%s,%s\n", value, git_commit_.c_str(), timestamp_.c_str());
+    }
+
+private:
+    FILE* f_ = nullptr;
+    CsvRow run_;
+    std::string git_commit_, timestamp_;
 };

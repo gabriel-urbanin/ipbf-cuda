@@ -10,7 +10,7 @@ DBGFLAGS  := -O0 -g -G -std=c++17 $(ARCH) -Wno-deprecated-gpu-targets
 
 BIN := bin
 
-.PHONY: all check lookup selftest stats debug memcheck clean
+.PHONY: all check lookup selftest stats debug memcheck ptxas plots clean
 
 all: lookup
 
@@ -47,6 +47,16 @@ debug: src/main.cu src/*.cuh | $(BIN)
 # Detects out-of-bounds accesses / race conditions (works on Pascal under WSL)
 memcheck: debug
 	$(CUDA_HOME)/bin/compute-sanitizer --tool memcheck ./$(BIN)/ip_lookup_dbg $(ARGS)
+
+# Registers per thread and shared memory of each kernel, as reported by ptxas
+# (experiment E5 in docs/MEASUREMENT.md).
+ptxas: | $(BIN)
+	@$(NVCC) $(NVFLAGS) -Xptxas -v src/main.cu -o $(BIN)/.ptxas_tmp 2>&1 | grep -E "Compiling entry function|Used [0-9]+ registers" ; rm -f $(BIN)/.ptxas_tmp
+	@$(NVCC) $(NVFLAGS) -DIPBF_STATS -Xptxas -v src/main.cu -o $(BIN)/.ptxas_tmp 2>&1 | grep -E "Compiling entry function|Used [0-9]+ registers" ; rm -f $(BIN)/.ptxas_tmp
+
+# Figures from results/*.csv into results/plots/ (needs the Python venv).
+plots:
+	.venv/bin/python scripts/plots/make_all.py
 
 clean:
 	rm -rf $(BIN)

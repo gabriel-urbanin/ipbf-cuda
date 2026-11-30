@@ -40,6 +40,10 @@ struct IpbfView {
 // In-lookup software counters (docs/MEASUREMENT.md section 5). They exist only
 // in the -DIPBF_STATS build, so the timed build is not affected.
 #ifdef IPBF_STATS
+constexpr int IPBF_NUM_STAGES = IPBF_NUM_FILTERS + 1;   // the eight filter tests, then the table probe
+
+// All fields are 64-bit so the struct can be handled as an array of words
+// (the kernel zeroes and flushes it that way).
 struct LookupStats {
     uint64_t filters_tested[IPBF_NUM_ROUNDS][IPBF_NUM_FILTERS];  // lookups that reached each filter
     uint64_t exit_level[IPBF_NUM_ROUNDS][IPBF_NUM_FILTERS + 1];  // rejected at filter f, or [8] = passed all
@@ -47,14 +51,48 @@ struct LookupStats {
     uint64_t filter_passes;                                      // rounds where all eight filters said yes
     uint64_t table_probes;                                       // slots read
     uint64_t table_hits;                                         // confirmed matches
+    // Divergence, GPU only (stay zero on the CPU). At each stage of each round:
+    // active_lanes sums the number of active threads of every warp that got
+    // there, warp_visits counts those warps. Their ratio is the average
+    // number of active lanes, out of 32.
+    uint64_t active_lanes[IPBF_NUM_ROUNDS][IPBF_NUM_STAGES];
+    uint64_t warp_visits[IPBF_NUM_ROUNDS][IPBF_NUM_STAGES];
 };
+
+// On the GPU all threads of a block count into one LookupStats in shared
+// memory, so the increment has to be atomic. On the CPU it is a plain add.
+IPBF_HD inline void ipbf_stat_add(uint64_t* counter, uint64_t value) {
+#ifdef __CUDA_ARCH__
+    atomicAdd(reinterpret_cast<unsigned long long*>(counter), static_cast<unsigned long long>(value));
+#else
+    *counter += value;
+#endif
+}
+
+// Divergence probe. __activemask() has one bit per thread of the warp that is
+// executing this instruction right now. The warp is counted once, by its
+// first active lane (blocks are one-dimensional, so the lane is threadIdx.x % 32).
+IPBF_HD inline void ipbf_stat_lanes(LookupStats* st, int round, int stage) {
+#ifdef __CUDA_ARCH__
+    const unsigned mask = __activemask();
+    if ((threadIdx.x & 31u) == static_cast<unsigned>(__ffs(static_cast<int>(mask)) - 1)) {
+        ipbf_stat_add(&st->active_lanes[round][stage], static_cast<uint64_t>(__popc(mask)));
+        ipbf_stat_add(&st->warp_visits[round][stage], 1);
+    }
+#else
+    (void)st; (void)round; (void)stage;
+#endif
+}
+
 #define IPBF_STATS_PARAM , LookupStats* st
 #define IPBF_STATS_ARG   , st
-#define IPBF_COUNT(expr) (expr)
+#define IPBF_COUNT(counter)      ipbf_stat_add(&(st->counter), 1)
+#define IPBF_LANES(round, stage) ipbf_stat_lanes(st, round, stage)
 #else
 #define IPBF_STATS_PARAM
 #define IPBF_STATS_ARG
-#define IPBF_COUNT(expr) ((void)0)
+#define IPBF_COUNT(counter)      ((void)0)
+#define IPBF_LANES(round, stage) ((void)0)
 #endif
 
 IPBF_HD inline uint32_t ipbf_bswap32(uint32_t v) {
@@ -107,7 +145,7 @@ IPBF_HD inline bool table_find(const IpbfView& v, uint32_t addr, uint32_t len,
     uint32_t p = table_home(addr, len, v.table_seed, v.capacity);
     for (;;) {
         const TableSlot s = v.table[p];
-        IPBF_COUNT(st->table_probes++);
+        IPBF_COUNT(table_probes);
         if (s.len == 0u) return false;
         if (s.addr == addr && s.len == len) {
             *next_hop = s.next_hop;
@@ -129,21 +167,23 @@ IPBF_HD inline uint32_t ipbf_lookup(const IpbfView& v, uint32_t ip IPBF_STATS_PA
 
         int f = 0;
         for (; f < IPBF_NUM_FILTERS; ++f) {
-            IPBF_COUNT(st->filters_tested[r][f]++);
+            IPBF_COUNT(filters_tested[r][f]);
+            IPBF_LANES(r, f);
             const uint32_t h = murmur3_32(ipbf_filter_key(addr, len, f), ipbf_key_bytes(f), v.filter_seed);
             if (!bf3d_test(v.words, v.dims[f], h)) break;
         }
-        IPBF_COUNT(st->exit_level[r][f]++);
+        IPBF_COUNT(exit_level[r][f]);
         if (f < IPBF_NUM_FILTERS) continue;
 
-        IPBF_COUNT(st->filter_passes++);
+        IPBF_COUNT(filter_passes);
+        IPBF_LANES(r, IPBF_NUM_FILTERS);
         uint32_t next_hop;
         if (table_find(v, addr, len, &next_hop IPBF_STATS_ARG)) {
-            IPBF_COUNT(st->table_hits++);
-            IPBF_COUNT(st->rounds[r]++);
+            IPBF_COUNT(table_hits);
+            IPBF_COUNT(rounds[r]);
             return next_hop;
         }
     }
-    IPBF_COUNT(st->rounds[IPBF_NUM_ROUNDS]++);
+    IPBF_COUNT(rounds[IPBF_NUM_ROUNDS]);
     return NO_ROUTE;
 }

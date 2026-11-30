@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Runs the measurement sweeps of docs/MEASUREMENT.md and records them in results/.
+
+    python3 scripts/sweep.py e5            # threads per block (v1)
+    python3 scripts/sweep.py e1            # batch size (v1, serial, trie)
+    python3 scripts/sweep.py e3            # bits per item (v1, serial, counters)
+    python3 scripts/sweep.py e3b           # table size, one prefix in K (v1, serial, counters)
+    python3 scripts/sweep.py e4            # counters and divergence at the defaults
+    python3 scripts/sweep.py all --dry-run # list every point and whether it is done
+
+The sweep is resumable: every finished point is logged in
+results/sweep_manifest.jsonl together with the commit it was built from, and
+points already logged for the current commit are skipped. It can be stopped and
+relaunched at any time; --budget stops it cleanly before starting a new point.
+
+Timings are only meaningful on an idle machine: run nothing else meanwhile.
+Uses only the standard library.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESULTS = os.path.join(ROOT, "results")
+MANIFEST = os.path.join(RESULTS, "sweep_manifest.jsonl")
+RELEASE = os.path.join("bin", "ip_lookup")
+STATS = os.path.join("bin", "ip_lookup_stats")
+PREFIXES = os.path.join("data", "processed", "prefixes.txt")
+QUERIES = {
+    "synthetic": os.path.join("data", "processed", "queries.bin"),
+    "random": os.path.join("data", "processed", "queries_random.bin"),
+}
+
+THREADS_PER_BLOCK = [64, 128, 256, 512, 1024]
+BATCHES = [10_000, 30_000, 100_000, 300_000, 1_000_000, 3_000_000, 10_000_000]
+BITS_PER_ITEM = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64]
+PREFIX_SAMPLES = [1, 4, 16, 64, 256, 1024]
+SERIAL_BATCH_IN_SIZE_SWEEPS = 1_000_000   # serial runs of E3/E3b use fewer queries (time budget)
+
+
+def point(experiment, workload, version, name, binary, extra, timed=True, facts=False):
+    """One program run. `key` identifies it in the manifest."""
+    exp = experiment.upper()
+    args = [binary, PREFIXES, QUERIES[workload], "--workload", workload, "--experiment", exp] + extra
+    if timed:
+        args += ["--csv", os.path.join("results", f"{experiment}.csv")]
+    if facts:
+        args += ["--facts-csv", os.path.join("results", f"{experiment}_facts.csv")]
+    return {"key": f"{experiment}/{workload}/{name}/{version}", "args": args, "timed": timed}
+
+
+def points_e5(workloads):
+    return [point("e5", w, "v1", f"tpb={t}", RELEASE, ["--gpu", "--threads-per-block", str(t)], facts=True)
+            for w in workloads for t in THREADS_PER_BLOCK]
+
+
+def points_e1(workloads):
+    out = []
+    for w in workloads:
+        for b in BATCHES:   # the three versions of one batch size run back to back
+            lim = ["--limit", str(b)]
+            out.append(point("e1", w, "v1", f"batch={b}", RELEASE, lim + ["--gpu"]))
+            out.append(point("e1", w, "serial", f"batch={b}", RELEASE, lim))
+            out.append(point("e1", w, "trie", f"batch={b}", RELEASE, lim + ["--time-truth"]))
+    return out
+
+
+def size_sweep(experiment, workloads, names_and_flags):
+    out = []
+    for w in workloads:
+        for name, flags in names_and_flags:
+            out.append(point(experiment, w, "v1", name, RELEASE, flags + ["--gpu"], facts=True))
+            out.append(point(experiment, w, "serial", name, RELEASE,
+                             flags + ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]))
+            out.append(point(experiment, w, "counters", name, STATS, flags + ["--gpu"], timed=False, facts=True))
+    return out
+
+
+def points_e3(workloads):
+    return size_sweep("e3", workloads, [(f"c={c}", ["--bits-per-item", str(c)]) for c in BITS_PER_ITEM])
+
+
+def points_e3b(workloads):
+    return size_sweep("e3b", workloads, [(f"sample={k}", ["--prefix-sample", str(k)]) for k in PREFIX_SAMPLES])
+
+
+def points_e4(workloads):
+    return [point("e4", w, "counters", "default", STATS, ["--gpu"], timed=False, facts=True) for w in workloads]
+
+
+SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b}
+
+
+def sh(cmd):
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+
+
+def current_commit():
+    # Same rule as git_commit_tag() in src/bench.cuh: the tag follows the code
+    # (src/ and the Makefile), not commits that only touch docs or results.
+    code = [":(top)src", ":(top)Makefile"]
+    commit = sh(["git", "log", "-1", "--format=%h", "--abbrev=7", "--"] + code).stdout.strip()
+    dirty = sh(["git", "status", "--porcelain", "--untracked-files=all", "--"] + code).stdout
+    return commit, bool(dirty.strip())
+
+
+def done_keys(commit):
+    keys = set()
+    if os.path.exists(MANIFEST):
+        with open(MANIFEST) as f:
+            for line in f:
+                rec = json.loads(line)
+                if rec["commit"] == commit:
+                    keys.add(rec["key"])
+    return keys
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("sweep", choices=list(SWEEPS) + ["all"])
+    ap.add_argument("--workload", choices=list(QUERIES), action="append", help="default: both")
+    ap.add_argument("--dry-run", action="store_true", help="list the points and their status, run nothing")
+    ap.add_argument("--budget", type=float, default=0, help="stop before starting a point once this many seconds have passed")
+    ap.add_argument("--allow-dirty", action="store_true", help="run with uncommitted code (rows get a -dirty tag)")
+    a = ap.parse_args()
+
+    workloads = a.workload or list(QUERIES)
+    names = list(SWEEPS) if a.sweep == "all" else [a.sweep]
+    todo = [p for n in names for p in SWEEPS[n](workloads)]
+
+    commit, dirty = current_commit()
+    tag = commit + ("-dirty" if dirty else "")
+    finished = done_keys(tag)
+
+    if a.dry_run:
+        for p in todo:
+            print(("done    " if p["key"] in finished else "pending ") + p["key"])
+        print(f"{sum(p['key'] in finished for p in todo)} of {len(todo)} points done for commit {tag}")
+        return 0
+
+    if dirty and not a.allow_dirty:
+        sys.exit("src/ or the Makefile has uncommitted changes: commit first, so the rows get a clean commit tag "
+                 "(or pass --allow-dirty for a throwaway run).")
+    for target in (RELEASE, STATS):
+        if subprocess.run(["make", "-q", target], cwd=ROOT).returncode != 0:
+            sys.exit(f"{target} is missing or out of date: run `make` and `make stats` first.")
+    os.makedirs(RESULTS, exist_ok=True)
+
+    start = time.time()
+    ran = 0
+    for p in todo:
+        if p["key"] in finished:
+            continue
+        if a.budget and time.time() - start > a.budget:
+            print(f"budget of {a.budget:.0f} s reached; relaunch to continue")
+            break
+        t0 = time.time()
+        r = sh(p["args"])
+        out = r.stdout + r.stderr
+        if r.returncode != 0 or "identical" not in out:
+            print(out[-3000:])
+            sys.exit(f"FAILED: {p['key']} (exit code {r.returncode}); nothing was logged for this point")
+        summary = ""
+        for pattern in (r"H2D .*", r"(Serial ipBF|Ground-truth trie): median [0-9.]+ ms \(IQR [0-9.]+",
+                        r"Lane attribution check.*: \w+"):
+            m = re.search(pattern, out)
+            if m:
+                summary = m.group(0).strip()
+                break
+        entries = re.search(r"-> (\d+) unique entries", out)
+        with open(MANIFEST, "a") as f:
+            f.write(json.dumps({"key": p["key"], "commit": tag, "seconds": round(time.time() - t0, 1),
+                                "num_entries": int(entries.group(1)) if entries else None,
+                                "time": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
+        ran += 1
+        print(f"[{time.time() - start:6.0f} s] {p['key']:<42} {summary}", flush=True)
+
+    left = sum(p["key"] not in done_keys(tag) for p in todo)
+    print(f"{ran} point(s) run now, {left} left of {len(todo)} for commit {tag}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
