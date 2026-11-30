@@ -102,9 +102,15 @@ public:
                   "num_entries,filter_bytes,rep,h2d_ms,kernel_ms,d2h_ms,total_ms,mlookups_s,eff_gbs,"
                   "fp_rate,probes_per_lookup,git_commit,driver,timestamp\n", f_);
         }
-        // Short commit hash, with "-dirty" when tracked files have uncommitted
-        // changes, so a row is never attributed to code it was not built from.
-        git_commit_ = first_line_of("git describe --always --dirty --abbrev=7" IPBF_NO_STDERR);
+        // Short commit hash, with "-dirty" when tracked files outside results/
+        // have uncommitted changes, so a row is never attributed to code it was
+        // not built from. results/ is excluded because this file is tracked and
+        // appending to it must not mark the next run as dirty.
+        git_commit_ = first_line_of("git rev-parse --short=7 HEAD" IPBF_NO_STDERR);
+        if (!git_commit_.empty() &&
+            !first_line_of("git status --porcelain --untracked-files=no -- \":(top)\" \":(top,exclude)results\""
+                           IPBF_NO_STDERR).empty())
+            git_commit_ += "-dirty";
         driver_ = first_line_of("nvidia-smi --query-gpu=driver_version --format=csv,noheader" IPBF_NO_STDERR);
         char ts[32];
         const std::time_t now = std::time(nullptr);

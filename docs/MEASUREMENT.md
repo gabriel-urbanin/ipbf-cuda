@@ -71,4 +71,4 @@ rep,h2d_ms,kernel_ms,d2h_ms,total_ms,mlookups_s,eff_gbs,fp_rate,probes_per_looku
 git_commit,driver,timestamp
 ```
 
-`num_entries` is the entry count after prefix expansion. The per-filter primes x, y, z follow from `bits_per_item` and are printed by the program, not stored per row. Fields that don't apply to an experiment stay empty. `git_commit` comes from `git describe --always --dirty --abbrev=7` (the short hash, plus `-dirty` when tracked files have uncommitted changes: commit before recording results), and `driver` from `nvidia-smi --query-gpu=driver_version --format=csv,noheader`.
+`num_entries` is the entry count after prefix expansion. The per-filter primes x, y, z follow from `bits_per_item` and are printed by the program, not stored per row. Fields that don't apply to an experiment stay empty. `git_commit` is the short hash from `git rev-parse --short=7 HEAD`, plus `-dirty` when tracked files outside `results/` have uncommitted changes (commit code before recording results), and `driver` from `nvidia-smi --query-gpu=driver_version --format=csv,noheader`.
