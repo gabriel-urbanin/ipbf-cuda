@@ -78,13 +78,32 @@ python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_ra
 
 ```bash
 make            # bin/ip_lookup  (-arch sm_61, -O3, -lineinfo)
-./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin
+make selftest   # built-in correctness tests, needs no data files
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries_random.bin --workload random
 make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin"   # compute-sanitizer
 make check      # re-runs the environment test
-make stats      # instrumented build with in-kernel counters (docs/MEASUREMENT.md); never time it
+make stats      # instrumented build with software counters (docs/MEASUREMENT.md); never time it
+./bin/ip_lookup_stats data/processed/prefixes.txt data/processed/queries.bin --workload synthetic
 ```
 
-The skeleton in `src/main.cu` already loads the data, allocates GPU memory and times the kernel with `cudaEvent` (Mlookups/s). The ipBF filters and the kernel are still to be implemented.
+**Current state: v0.** `bin/ip_lookup` runs the serial (CPU) ipBF: it expands the prefixes, builds the eight filters and the hash table, checks every result against an exact LPM ground truth (it exits with an error on any mismatch), and then times the lookup loop with 3 warm-ups and 30 repetitions (median and IQR). The CUDA kernel is still a stub and only runs with `--gpu-stub`. New to the algorithm? Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) (in Portuguese).
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--bits-per-item C` | filter bits per distinct key (may be fractional) | 16 |
+| `--load-factor F` | hash-table load factor, 0 < F < 1 | 0.5 |
+| `--seed S`, `--table-seed S` | hash seeds of the filters and of the table | 42, 1042 |
+| `--dims Fn=x,y,z` | explicit dimensions for one filter (F1..F4, R1..R4), repeatable | prime rule |
+| `--limit N` | use only the first N queries (batch size) | all |
+| `--reps N`, `--warmup N` | timed repetitions and untimed warm-up runs | 30, 3 |
+| `--workload NAME`, `--experiment ID` | labels written to the CSV | `unspecified`, `adhoc` |
+| `--csv PATH` | append one row per timed repetition (schema in `docs/MEASUREMENT.md`) | off |
+| `--check-truth N` | check the ground truth by brute force on N queries | off |
+| `--unique-ids` | use the prefix index as next hop, so "identical" means "same prefix matched" | off |
+| `--selftest` | run the built-in tests and exit | |
+
+Commit before recording results: the CSV's `git_commit` column gets a `-dirty` suffix when tracked files have uncommitted changes.
 
 ## 5. Profiling
 
@@ -138,12 +157,19 @@ CLAUDE.md                instructions for Claude Code (imports docs/PROPOSAL.md 
 docs/PROPOSAL.md         project specification and profiling methodology
 docs/ipBF.md             base algorithm (ipBF paper), errata and implementation decisions
 docs/MEASUREMENT.md      tool status, experiments E1–E9, software counters, CSV schema
+docs/LEARNING_GUIDE.md   study guide: the algorithm explained from scratch (Brazilian Portuguese)
 docs/ref/                original paper PDF (not versioned)
 setup_wsl_cuda.sh        full WSL setup
 requirements.txt         Python packages for the data and plotting scripts
-Makefile                 sm_61 build (release, debug, memcheck, stats)
+Makefile                 sm_61 build (release, selftest, debug, memcheck, stats)
 src/check_gpu.cu         environment test (properties + bandwidth)
-src/main.cu              IP lookup skeleton
+src/main.cu              command line, serial ipBF run, validation and timing; CUDA kernel stub
+src/murmur3.cuh          MurmurHash3_x86_32 (host + device)
+src/ipbf.cuh             filter keys, 3D indexing, table probe, 4-round lookup (host + device)
+src/ipbf_build.cuh       prefix expansion, filter sizing, filter and table build (host)
+src/lpm_ref.cuh          ground truth: binary trie and brute force (host)
+src/selftest.cuh         built-in tests (--selftest)
+src/bench.cuh            repetition timing, median/IQR, CSV writer
 src/io.cuh               prefix and query loaders
 src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
 scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_profile.sh (nvprof on Windows);

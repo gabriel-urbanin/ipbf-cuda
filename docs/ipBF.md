@@ -66,6 +66,13 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D3. Dimensions.**
 - [x] Choose primes x, y and z per filter to reach about `c` bits per item (c between 8 and 16, for example), based on each level's number of **distinct** keys.
 - Note: F4 and R4 have **at most 256** possible keys, and F3 and R3 at most 65,536. With about 1 million entries, F4 and R4 will likely **saturate** (always "yes") and filter almost nothing. Measure and discuss in the report.
+- Measured in v0 (2026-11-01 RIB, 4,645,551 entries). With the length byte in the key (D1(b), D2) the bounds above become 259 for F4, 1,024 for R4, 65,794 for F3 and 196,864 for R3. Distinct keys found:
+
+  | F1 | F2 | F3 | F4 | R1 | R2 | R3 | R4 |
+  |---|---|---|---|---|---|---|---|
+  | 4,645,551 | 179,037 | 54,312 | 259 | 4,645,551 | 4,533,593 | 61,576 | 541 |
+
+  The large filters are therefore F1, R1 and R2 (about 9.6 MB each at c = 16). F2 is small because 97% of the entries are /24, where `o4` is 0.
 
 **D4. Resolution hash table.**
 - [x] Open addressing (linear probing) in a flat array, with key `(address, length)` and value next hop (origin ASN). The **same structure** on CPU and GPU so the comparison is fair (no `std::unordered_map` in the serial version only).
@@ -76,10 +83,27 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D6. Output contract.**
 - [x] One `uint32_t` per query: the next hop (origin ASN), or `NO_ROUTE = 0xFFFFFFFF` (`src/io.cuh`). ASNs are 32-bit, so an `int32_t` with `-1` would overflow for ASNs ≥ 2^31. ASN 4294967295 is reserved (RFC 7300); 0 is not a safe sentinel because an empty AS path yields origin 0.
 
+**D7. Table slot layout.**
+- [x] 12-byte slot `{uint32 addr, uint32 len, uint32 next_hop}`. `len == 0` marks an empty slot (no real entry has length 0). Other layouts (16-byte padded slot, separate key and value arrays) are left to v2, where they can be measured.
+
+**D8. Table capacity.**
+- [x] Exact: `capacity = ceil(entries / load_factor)`, slot `= hash % capacity`, linear probing with wrap-around. Not rounded to a power of two, so a load-factor sweep hits the requested values. Default load factor 0.5.
+
+### 4.1 Implementation notes (v0)
+
+Choices made inside the freedom that D2 and D3 leave. They are fixed in `src/ipbf.cuh` and `src/ipbf_build.cuh`.
+
+- **Key bytes.** The octets in the order of the table in section 2, followed by one trailing byte with the raw length (8, 16, 24 or 32). The hash-table key is `o1 o2 o3 o4 len`.
+- **Seeds.** One seed for the eight filters (default 42) and a different one for the table slot (default 1042), so table position and filter position do not come from the same hash value.
+- **Prime rule.** Per filter, `ceil(c · n / 64)` words with `n` the number of distinct keys, then the three distinct, odd, consecutive primes with the smallest product that reaches it (floor 3·5·7). `c` is a floating-point value. `--dims` overrides the rule for one filter.
+- **Why distinct and odd.** With `x == y` the indices `h % x` and `h % y` are always equal and only `1/x` of the words is reachable. A factor of 2 would tie one index to `ρ = h % 64`. With distinct odd primes, `h → (i, j, k, ρ)` is a bijection on `h mod 64xyz` (Chinese remainder theorem): the 3DBF is a 1D Bloom filter with `k = 1` under a fixed permutation. Only the product `x·y·z` affects the false-positive rate, not the shape.
+- **Hash limit.** The hash has 32 bits, so a filter is limited to 2^26 words (2^32 bits).
+- **Constant keys.** Zeroed octets make some forward keys constant: F4 in the /24 round, F3 and F4 in /16, F2 to F4 in /8. v0 still tests all eight filters in every round, as the paper does. Skipping them would be an optimization and a documented deviation.
+
 ## 5. Serial vs. CUDA
 
 - **Serial (CPU):** a loop over the queries implementing sections 1 and 2 with the decisions in section 4. This is the comparison baseline.
 - **CUDA:** one thread per query, with the same hash function, parameters and memory layout. Filters and table are built on the CPU and copied to the GPU once.
-- **GPU memory:** the large filters (F1/R1, F2/R2) and the table live in global memory with random access. The 1050 Ti's L2 is only 1 MiB.
-- **Possible optimized variant** (document it as a deviation from the paper if used): F3/R3 (65,536 bits = 8 KiB) and F4/R4 (256 bits) fit **whole and exact** in shared or constant memory.
+- **GPU memory:** the large filters (F1, R1 and R2, see the measured key counts under D3) and the table (about 106 MiB at load factor 0.5) live in global memory with random access. The 1050 Ti's L2 is only 1 MiB.
+- **Possible optimized variant** (document it as a deviation from the paper if used): the small filters fit **whole and exact** (one bit per possible key, no false positives) in shared or constant memory. With the length byte in the key that is 259 bits for F4, 1,024 for R4, 65,794 for F3 (about 8 KiB) and 196,864 for R3 (about 24 KiB).
 - Metrics and measurement protocol: see `docs/PROPOSAL.md`, section 5, and `docs/MEASUREMENT.md`.

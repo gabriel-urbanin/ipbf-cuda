@@ -8,8 +8,8 @@ Algorithm (ipBF paper, errata and decisions): @docs/ipBF.md. Avoid using the PDF
 
 ## Project state and decisions
 
-- The code is a skeleton: `src/main.cu` loads the data, allocates GPU buffers and times a stub `lookup_kernel` that writes `NO_ROUTE`. The filters, the resolution hash table, the serial version and the ground-truth LPM do not exist yet. The roadmap is v0 to v5 in section 6 of the proposal. Update this bullet as versions land.
-- Decisions D1 to D6 in section 4 of `docs/ipBF.md` are all closed by the project author: implement them as written and do not reopen them. Under D1 the ticked option, (b), is the chosen one, and the unticked (a) and (c) are the rejected alternatives. If a new design gap comes up that those decisions do not cover, ask instead of choosing silently, then record the answer in that section.
+- **v0 is done** (serial CPU ipBF). `bin/ip_lookup` expands the prefixes, builds the eight filters and the hash table, validates every result against the ground-truth trie and times the serial loop. On the 2026-11-01 RIB it matches the ground truth on 100% of 10M queries for both workloads. The CUDA side is still the stub `lookup_kernel` in `src/main.cu` (writes `NO_ROUTE`, runs only with `--gpu-stub`); v1 starts there. The roadmap is v0 to v5 in section 6 of the proposal. Update this bullet as versions land.
+- Decisions D1 to D8 in section 4 of `docs/ipBF.md` are all closed by the project author: implement them as written and do not reopen them. Under D1 the ticked option, (b), is the chosen one, and the unticked (a) and (c) are the rejected alternatives. If a new design gap comes up that those decisions do not cover, ask instead of choosing silently, then record the answer in that section.
 - Concrete values that the decisions leave free (bits per item `c`, the primes x, y, z, the table load factor) are experiment parameters. Keep them configurable so the sweeps in `docs/MEASUREMENT.md` can vary them.
 
 ## Commands
@@ -18,10 +18,11 @@ Algorithm (ipBF paper, errata and decisions): @docs/ipBF.md. Avoid using the PDF
 - `make check` → environment test (GPU, CC 6.1, bandwidth)
 - `make debug` → builds `bin/ip_lookup_dbg` (`-O0 -g -G`)
 - `make memcheck ARGS="<prefixes> <queries>"` → runs the debug build under `compute-sanitizer`
-- `make stats` → builds `bin/ip_lookup_stats` with `-DIPBF_STATS` (in-kernel software counters; never timed)
-- `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin`
+- `make stats` → builds `bin/ip_lookup_stats` with `-DIPBF_STATS` (software counters inside the lookup; never timed)
+- `make selftest` → `./bin/ip_lookup --selftest`: hash vectors, prime chooser and hand-written tables compared three ways (ipBF, trie, brute force). Needs no data files, takes a second.
+- `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic` → build, validate against the ground truth (exit code 1 on any mismatch), then time 30 repetitions. Options are listed in README section 4; for a quick check add `--limit 1000000 --reps 3`.
 - `METRICS=trace scripts/win_profile.sh <tag> <args>` → nvprof GPU time summary on native Windows → `results/nvprof_<tag>.csv`
-- There is no test suite or linter. Correctness is checked by comparing against the CPU reference (see Conventions) and with `make memcheck`.
+- There is no linter. Correctness is checked with `make selftest`, by the validation every run does against the ground truth (see Conventions), and with `make memcheck` for kernels. When changing lookup or build code, also run both workloads with `--unique-ids`: nested prefixes often share an origin ASN, which can hide a match with the wrong prefix.
 
 Data pipeline, in order (`data/processed/` starts empty):
 
@@ -37,7 +38,9 @@ python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_ra
 ## Code structure
 
 - **Single translation unit.** The Makefile compiles only `src/main.cu` (and `src/check_gpu.cu` for `make check`). Everything else is header-only `inline` code in `src/*.cuh`, and the build rule depends on `src/*.cuh`. Add new modules as `.cuh` headers, or extend the Makefile if a second `.cu` is needed.
-- **Serial and CUDA must share the same code** for the hash, the filter indexing and the table probe (same function, parameters and memory layout, per section 5 of `docs/ipBF.md`). Write those as `__host__ __device__` functions in a `.cuh` instead of keeping two copies.
+- **Serial and CUDA must share the same code** for the hash, the filter indexing and the table probe (same function, parameters and memory layout, per section 5 of `docs/ipBF.md`). That code is `src/murmur3.cuh` and `src/ipbf.cuh`, all `__host__ __device__` (macro `IPBF_HD`) and reading only through the plain-data `IpbfView`. A kernel should call `ipbf_lookup` with a view whose pointers are device pointers, not reimplement it.
+- **Modules:** `ipbf_build.cuh` (host: expansion, sizing, filter and table build, owns the memory in `IpbfIndex`), `lpm_ref.cuh` (host: ground-truth trie and brute force; it must not include any ipBF header), `selftest.cuh`, `bench.cuh` (timing statistics and the CSV writer).
+- **Counters:** the `IPBF_STATS` build adds a `LookupStats*` argument to `ipbf_lookup` and `table_find` through the `IPBF_STATS_PARAM` / `IPBF_STATS_ARG` macros. Code that calls them must compile in both builds.
 - **LPM is done by prefix expansion (decision D1(b)), which shapes every component:**
   - Build: each `/L` prefix is expanded to the next length in {8, 16, 24, 32}. An entry is `(address with the remaining octets zeroed, length)`, and that pair is both the filter key and the hash table key.
   - When two prefixes expand to the same entry, the one with the longest original length must keep the next hop. Otherwise the result will not match the ground truth.
@@ -49,7 +52,7 @@ python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_ra
   - `queries.bin`: raw little-endian `uint32`, one destination IP per packet.
   - IPs are in host byte order with the first octet in the top byte (`o1 << 24 | ... | o4`). Octet extraction for the forward and reverse filter keys must follow this.
   - Output is one `uint32_t` per query: the next hop, or `NO_ROUTE` (`0xFFFFFFFF`) for "no route" (decision D6).
-- **Workloads:** `--synthetic` queries are drawn inside existing prefixes and `--random` queries are uniform 32-bit IPs, both with a fixed seed (42). Synthetic never exercises the "no route" path; random mostly does.
+- **Workloads:** `--synthetic` queries are drawn inside existing prefixes and `--random` queries are uniform 32-bit IPs, both with a fixed seed (42). Synthetic never exercises the "no route" path; on random, 26.85% of the queries have no route (measured on the 2026-11-01 RIB).
 - **Timing** goes through `GpuTimer` (`src/cuda_utils.cuh`), which takes an optional stream. Wrap CUDA calls in `CUDA_CHECK`.
 
 ## Environment rules (non-negotiable)
@@ -66,6 +69,7 @@ python scripts/pcap_to_queries.py --random 10000000 -o data/processed/queries_ra
 
 - C++17/CUDA code. Comments, identifiers and messages in English.
 - Exception: the final report lives in `latex/` and is written in Brazilian Portuguese, one `.tex` file per section (section 7 of the proposal).
+- Second exception: `docs/LEARNING_GUIDE.md`, the author's study guide, is also in Brazilian Portuguese. Keep it in sync when the algorithm, the decisions or the file layout change.
 - Every new kernel version must be validated against the CPU reference (100% identical results) before being measured.
 - Experiment results go to `results/*.csv` (one row per run). Plots are generated by scripts in `scripts/plots/` from the CSVs.
 - Shared headers in `src/*.cuh`; data tools in `scripts/`.

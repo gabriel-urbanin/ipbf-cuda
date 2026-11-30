@@ -1,0 +1,851 @@
+# Guia de estudo: o ipBF do zero
+
+Este guia explica, sem pressa, tudo o que você precisa saber para entender a versão serial do ipBF (a **v0**) e o gabarito exato que valida os resultados. Ele foi escrito para quem está no primeiro ano de computação: cada ideia vem com uma analogia do dia a dia, depois um exemplo com números pequenos que dá para conferir na mão, e por fim o nome da função que vai implementar aquilo.
+
+> **Situação em 29/11/2026.** A v0 está implementada e validada: o resultado é idêntico ao gabarito em 100% das consultas, nas duas cargas de trabalho. Os arquivos e funções citados aqui existem em `src/`. Todos os números do guia foram calculados ou medidos de verdade: os exemplos de hash usam MurmurHash3 com seed 42 (o autoteste do programa confere vários deles), e os números da tabela de rotas vêm do RIB `rib.20261101.0000.bz2`.
+
+Os termos técnicos ficam em inglês (*hash*, *next hop*, *prefix*, *false positive*), porque é assim que aparecem no código e nos outros documentos. A especificação formal continua em [ipBF.md](ipBF.md). Este guia é a versão "conversada" dela.
+
+**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 12 falam de validação, medição e do que vem depois. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
+
+---
+
+## 0. O filme inteiro em um minuto
+
+```text
+        CONSTRUÇÃO (uma vez)                         CONSULTA (milhões de vezes)
+
+prefixes.txt ──► expansão ──► entradas                     IP de destino
+1,16 milhão      (seção 6)    4,65 milhões                      │
+de prefixos                       │                             ▼
+                      ┌───────────┴──────────┐      até 4 rodadas: /32, /24, /16, /8
+                      ▼                      ▼                  │
+               8 filtros 3D             tabela hash             ▼
+               (seções 3 a 5)           (seção 7)     os 8 filtros dizem "talvez"?
+                                                        │ não            │ sim
+                                                        ▼                ▼
+                                                 próxima rodada   a tabela confirma?
+                                                                    │ não       │ sim
+                                                                    ▼           ▼
+                                                             próxima rodada   next hop
+```
+
+Em uma frase: os **filtros** são um jeito barato de dizer "com certeza não está aqui", e a **tabela hash** é o lugar caro onde mora a resposta de verdade. O filtro existe para evitar visitas inúteis à tabela.
+
+---
+
+## 1. O problema: para onde eu mando este pacote?
+
+### 1.1 O que um roteador faz
+
+Um roteador é como um funcionário dos Correios numa central de triagem. Chega um pacote com um endereço de destino. O funcionário não sabe o caminho completo até a casa da pessoa: ele só precisa decidir **em qual esteira** colocar o pacote. A próxima central decide o passo seguinte.
+
+Na internet, a "esteira" se chama ***next hop*** (próximo salto) e a decisão se chama ***IP lookup***. Um roteador de núcleo faz isso milhões de vezes por segundo, e é por isso que vale a pena usar uma GPU.
+
+### 1.2 O que é um endereço IPv4
+
+Um endereço IPv4 são **32 bits**. Para facilitar a leitura, escrevemos esses 32 bits como quatro números de 0 a 255, um para cada grupo de 8 bits. Cada grupo é um **octeto**.
+
+```text
+   10   .    1    .    6    .   77
+00001010  00000001  00000110  01001101
+   o1        o2        o3        o4
+```
+
+Para o computador, isso é um único número inteiro de 32 bits (`uint32_t`):
+
+```text
+10·2^24 + 1·2^16 + 6·2^8 + 77 = 167839309 = 0x0A01064D
+```
+
+Neste projeto o primeiro octeto fica sempre nos bits mais altos. Para pegar um octeto, deslocamos e mascaramos:
+
+```c
+o1 = (ip >> 24) & 0xFF;   o2 = (ip >> 16) & 0xFF;
+o3 = (ip >>  8) & 0xFF;   o4 =  ip        & 0xFF;
+```
+
+### 1.3 O que é um prefixo
+
+A tabela de rotas não guarda um destino para cada endereço (seriam 4 bilhões de linhas). Ela guarda **blocos** de endereços. É como um CEP: os primeiros dígitos dizem a região, e todos os endereços daquela região vão para a mesma esteira.
+
+Um bloco é escrito como `endereço/comprimento`, por exemplo `10.1.0.0/16`. O número depois da barra diz **quantos bits do começo são fixos**. Essa parte fixa é o **prefixo**.
+
+| Prefixo | Bits fixos | Endereços cobertos | Quantos |
+|---|---|---|---|
+| `10.0.0.0/8` | os 8 primeiros (`10`) | 10.0.0.0 a 10.255.255.255 | 16.777.216 |
+| `10.1.0.0/16` | os 16 primeiros (`10.1`) | 10.1.0.0 a 10.1.255.255 | 65.536 |
+| `10.1.4.0/22` | os 22 primeiros | 10.1.4.0 a 10.1.7.255 | 1.024 |
+| `10.1.6.0/23` | os 23 primeiros | 10.1.6.0 a 10.1.7.255 | 512 |
+
+Quanto **maior** o número depois da barra, **menor** e mais específico é o bloco.
+
+Para saber se um IP pertence a um prefixo `/L`, zeramos os bits que não são fixos e comparamos. Zerar esses bits se chama **aplicar a máscara**:
+
+```c
+mascara = 0xFFFFFFFF << (32 - L);       // L = 24  ->  0xFFFFFF00
+(ip & mascara) == endereco_do_prefixo   // 10.1.6.77 & mascara(24) = 10.1.6.0
+```
+
+### 1.4 Longest prefix match (LPM)
+
+Repare que os quatro blocos da tabela acima ficam **um dentro do outro**. O endereço `10.1.6.77` pertence aos quatro ao mesmo tempo. Qual deles vale?
+
+A regra da internet é: **vence o prefixo mais longo**, ou seja, o mais específico. É o mesmo raciocínio de uma placa de trânsito: "Minas Gerais, siga em frente" e "Belo Horizonte, saída à direita". Se você vai para Belo Horizonte, obedece à placa mais específica.
+
+Esta é a **tabela de brinquedo** que vamos usar no guia inteiro:
+
+| Prefixo | Next hop |
+|---|---|
+| `10.0.0.0/8` | 100 |
+| `10.1.0.0/16` | 200 |
+| `10.1.4.0/22` | 300 |
+| `10.1.6.0/23` | 400 |
+
+E estas são as respostas corretas para alguns destinos:
+
+| IP de destino | Prefixos que cobrem o IP | Mais longo | Resposta |
+|---|---|---|---|
+| `10.1.6.77` | /8, /16, /22, /23 | /23 | **400** |
+| `10.1.5.0` | /8, /16, /22 | /22 | **300** |
+| `10.1.9.9` | /8, /16 | /16 | **200** |
+| `10.200.1.1` | /8 | /8 | **100** |
+| `11.2.3.4` | nenhum | | **sem rota** |
+
+Quando nenhum prefixo cobre o IP, a resposta é o valor especial `NO_ROUTE = 0xFFFFFFFF`.
+
+**O projeto inteiro é isto:** dada uma tabela com cerca de 1,16 milhão de prefixos reais e 10 milhões de IPs de destino, devolver o next hop certo para cada IP, o mais rápido possível.
+
+No nosso caso o "next hop" é o **ASN de origem** do prefixo (o número da organização dona do bloco). É um substituto: o arquivo do RouteViews não diz por qual porta um roteador de verdade mandaria o pacote.
+
+---
+
+## 2. Hash: o liquidificador de números
+
+Uma **função de hash** recebe um dado qualquer (aqui, alguns bytes) e devolve um número de tamanho fixo (aqui, 32 bits, de 0 a 4.294.967.295). Pense num liquidificador: você coloca os ingredientes e sai uma mistura que não lembra em nada o que entrou.
+
+Três propriedades importam para nós:
+
+1. **Determinística.** A mesma entrada dá sempre a mesma saída. Sem isso não daria para procurar depois o que foi guardado.
+2. **Espalha bem.** As saídas ficam distribuídas por toda a faixa de 32 bits, sem amontoar.
+3. **Efeito avalanche.** Mudar um único bit da entrada muda a saída completamente.
+
+Usamos a **MurmurHash3** (versão `x86_32`), uma função rápida e muito usada, que não é criptográfica. Ela recebe também uma **seed** (semente): um número que muda o "tempero" da mistura. Com a mesma entrada e outra seed, a saída é totalmente diferente.
+
+Exemplo real, com os bytes `10 1 5 0 24`:
+
+| Bytes de entrada | Seed | Hash |
+|---|---|---|
+| `10 1 5 0 24` | 42 | 1.669.941.110 |
+| `10 1 5 0 24` | 42 | 1.669.941.110 (igual: determinística) |
+| `10 1 5 `**`1`**` 24` | 42 | 3.825.896.580 (um byte mudou, tudo mudou) |
+| `10 1 5 0 24` | **43** | 3.987.518.062 (outra seed, outro resultado) |
+
+**Para que serve?** Para transformar uma chave em uma **posição**. Se eu tenho um vetor com `m` posições, a posição da chave é `hash % m` (o resto da divisão). Como o hash espalha bem, as chaves ficam distribuídas pelo vetor. Vamos usar isso duas vezes: para escolher um bit no filtro e para escolher uma gaveta na tabela.
+
+Função: `murmur3_32(bytes, quantos_bytes, seed)` em `src/murmur3.cuh`.
+
+---
+
+## 3. Bloom filter: o porteiro com lâmpadas
+
+### 3.1 A ideia
+
+Imagine o porteiro de uma festa com um milhão de convidados. A lista completa não cabe na mesa dele. Em vez da lista, ele tem uma fileira de **lâmpadas**, todas apagadas no começo.
+
+- **Para cadastrar um convidado:** ele passa o nome pelo liquidificador (hash), obtém um número e **acende a lâmpada** daquele número.
+- **Quando alguém chega:** ele calcula o número do nome e olha a lâmpada.
+  - **Apagada:** essa pessoa *com certeza* não foi cadastrada. Se tivesse sido, a lâmpada estaria acesa.
+  - **Acesa:** *talvez* seja convidada. A lâmpada pode ter sido acesa por ela ou por outra pessoa que caiu no mesmo número.
+
+Esse é o **Bloom filter** (Burton Bloom, 1970): um vetor de bits que responde "está no conjunto?" com duas respostas possíveis, **"não, com certeza"** ou **"talvez"**.
+
+### 3.2 Exemplo com 16 lâmpadas
+
+Vamos cadastrar três endereços num filtro de 16 bits. A chave são os 4 octetos, a seed é 42, e a posição é `hash % 16`.
+
+| Inserir | Hash | `hash % 16` |
+|---|---|---|
+| `10.1.4.0` | 3.073.728.043 | 11 |
+| `10.1.5.0` | 2.642.475.983 | 15 |
+| `10.1.6.0` | 711.034.710 | 6 |
+
+```text
+posição:  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15
+bit:      0  0  0  0  0  0  1  0  0  0  0  1  0  0  0  1
+```
+
+Agora as consultas:
+
+| Consultar | Hash | `hash % 16` | Bit | Resposta do filtro | Verdade |
+|---|---|---|---|---|---|
+| `10.1.5.0` | 2.642.475.983 | 15 | 1 | talvez | está |
+| `10.1.8.0` | 3.508.896.277 | 5 | 0 | **não** | não está |
+| `10.1.7.0` | 1.144.983.446 | 6 | 1 | talvez | **não está!** |
+
+A última linha é um **falso positivo** (*false positive*, FP): `10.1.7.0` nunca foi inserido, mas caiu na lâmpada 6, que o `10.1.6.0` tinha acendido.
+
+### 3.3 As duas regras de ouro
+
+1. **Nunca há falso negativo.** Se um item foi inserido, o bit dele está aceso e ninguém apaga bits. O filtro nunca diz "não" para algo que está lá.
+2. **Pode haver falso positivo.** Por isso um "talvez" precisa ser **confirmado** em outro lugar. No nosso caso, na tabela hash.
+
+Consequência: um falso positivo **nunca muda a resposta final**. Ele só custa tempo, porque provoca uma visita inútil à tabela.
+
+### 3.4 Quanto custa errar pouco
+
+Quanto mais lâmpadas por convidado, menor a chance de duas pessoas caírem na mesma. Esse número se chama **bits por item**, e no projeto é o parâmetro `c`.
+
+Se há `n` itens e `m` bits, a fração de bits acesos é aproximadamente `1 − e^(−n/m)`. Como `c = m/n`, isso é `1 − e^(−1/c)`. E a chance de um item que **não** está no conjunto cair num bit aceso é exatamente essa fração.
+
+| `c` (bits por item) | Bits acesos = chance de falso positivo |
+|---|---|
+| 1 | 63,2% |
+| 2 | 39,3% |
+| 4 | 22,1% |
+| 8 | 11,8% |
+| 16 | 6,1% |
+| 32 | 3,1% |
+
+O padrão do projeto será `c = 16`. Esse valor é um **parâmetro de experimento**: vamos variá-lo para ver a troca entre memória, velocidade e precisão.
+
+> **Detalhe:** um Bloom filter clássico acende `k` lâmpadas por item, usando `k` hashes diferentes. O ipBF usa `k = 1` em cada filtro e compensa usando **oito filtros** (seção 5).
+
+---
+
+## 4. Bloom filter 3D: o prédio de salas
+
+### 4.1 A ideia
+
+O artigo do ipBF organiza os bits de um jeito diferente. Em vez de uma fileira de lâmpadas, imagine um **prédio**:
+
+- `x` andares,
+- `y` corredores em cada andar,
+- `z` salas em cada corredor,
+- e dentro de cada sala, um painel com **64 interruptores** (uma palavra de 64 bits, `uint64_t`).
+
+Um único hash `h` decide tudo, com quatro restos de divisão:
+
+```text
+i = h % x      andar
+j = h % y      corredor
+k = h % z      sala
+ρ = h % 64     interruptor dentro da sala
+
+inserir:  B[i][j][k] |= (1 << ρ)        liga o interruptor
+testar:   (B[i][j][k] >> ρ) & 1         olha se está ligado
+```
+
+(`ρ` é a letra grega "rô", só um nome para a posição do bit.) No total o prédio tem `x · y · z · 64` bits.
+
+> **Errata E1.** A fórmula de teste impressa no artigo está invertida: ela dá "sim" quando o bit está apagado. Usamos o teste convencional acima.
+
+### 4.2 Exemplo na mão
+
+Um prédio pequeno com `x = 3`, `y = 5`, `z = 7`: são 105 salas e 105 × 64 = 6.720 bits. Vamos inserir a chave `10 1 5 0 24`, cujo hash com seed 42 é `h = 1.669.941.110`.
+
+```text
+h = 1669941110
+ ├─ h % 3  = 2    andar        i
+ ├─ h % 5  = 0    corredor     j
+ ├─ h % 7  = 5    sala         k
+ └─ h % 64 = 54   interruptor  ρ
+```
+
+Então ligamos o interruptor 54 da sala `B[2][0][5]`.
+
+### 4.3 Como isso fica na memória
+
+A memória do computador é uma fila única, não um prédio. As salas são numeradas em sequência, andar por andar, corredor por corredor:
+
+```text
+número da sala = (i · y + j) · z + k = (2 · 5 + 0) · 7 + 5 = 75      (de 0 a 104)
+```
+
+No código, o filtro é um vetor comum de `uint64_t` e a sala é `palavras[75]`. O "3D" existe só na conta do índice.
+
+Funções: `bf3d_word_index`, `bf3d_set` e `bf3d_test` em `src/ipbf.cuh`.
+
+### 4.4 Por que x, y e z são primos, e primos diferentes
+
+O artigo pede que as três dimensões sejam números primos. O motivo fica claro com um contraexemplo.
+
+**Se duas dimensões fossem iguais**, por exemplo `x = y = 5`, então `i = h % 5` e `j = h % 5` seriam **sempre o mesmo número**. Só seriam usadas as salas com andar igual a corredor: 5 × 7 = 35 das 175 salas. Os outros 80% do prédio ficariam vazios para sempre, e o filtro teria muito mais falsos positivos do que o tamanho dele sugere.
+
+Com três primos **diferentes**, os três restos não têm relação entre si, e todas as salas são alcançáveis. Esse fato tem nome: Teorema Chinês do Resto.
+
+**E precisam ser ímpares**, ou seja, o 2 fica de fora. O interruptor `ρ = h % 64` já usa os 6 bits mais baixos de `h`. Com `x = 2`, o andar seria o último bit de `h`, que também é o último bit de `ρ`: andar par só com interruptor par, e metade dos bits nunca seria usada.
+
+Regra do projeto: para cada filtro, calculamos quantas palavras são necessárias (`c` × número de chaves ÷ 64) e escolhemos **três primos ímpares consecutivos e diferentes** cujo produto alcance esse valor. O menor prédio possível é 3 × 5 × 7. Função: `choose_primes` em `src/ipbf_build.cuh`.
+
+> **Para pensar: o prédio é uma fileira disfarçada.**
+> Com primos ímpares e diferentes, cada combinação (andar, corredor, sala, interruptor) corresponde a exatamente um valor de `h % (64·x·y·z)`. No exemplo, a um valor de `h % 6720`. Ou seja: o filtro 3D se comporta como um Bloom filter comum de 6.720 bits em que a posição é `h % 6720`, só que com os bits guardados em outra ordem.
+> Isso significa que o formato do prédio (alto e fino, ou baixo e largo) **não muda** a taxa de falsos positivos. Só o tamanho total importa. É uma observação que o artigo não faz e que vamos conferir nos experimentos E3 e E7.
+
+---
+
+## 5. ipBF: oito filtros em vez de um
+
+### 5.1 A ideia do artigo
+
+O ipBF (Patgiri, Borgohain e Nayak, 2018) guarda cada endereço em **oito** filtros 3D. Quatro olham o endereço na ordem normal (*forward*, F1 a F4) e quatro na ordem invertida (*reverse*, R1 a R4). A cada nível, a chave perde o primeiro octeto.
+
+Para o endereço `o1.o2.o3.o4`:
+
+| Nível | Filtro forward | Chave | Filtro reverse | Chave |
+|---|---|---|---|---|
+| 1 | F1 | `o1 o2 o3 o4` | R1 | `o4 o3 o2 o1` |
+| 2 | F2 | `o2 o3 o4` | R2 | `o3 o2 o1` |
+| 3 | F3 | `o3 o4` | R3 | `o2 o1` |
+| 4 | F4 | `o4` | R4 | `o1` |
+
+**Inserir** um endereço liga um bit em cada um dos 8 filtros.
+
+**Consultar** um endereço percorre duas "correntes":
+
+```text
+flagF = F1 e F2 e F3 e F4      (corrente forward: para no primeiro "não")
+flagR = R1 e R2 e R3 e R4      (corrente reverse: só roda se a forward passou)
+presente = flagF e flagR
+```
+
+A analogia é um prédio com **oito portarias em sequência**. Para entrar, você precisa do "talvez" de todas. Um impostor (falso positivo) teria de dar sorte oito vezes. E basta **um** "não" para ser barrado, sem passar pelas portarias seguintes. Essa parada antecipada (*early exit*) é o que torna rápidas as consultas de endereços que não estão na tabela.
+
+Só quando `presente` é verdadeiro o algoritmo vai à tabela hash buscar o next hop.
+
+### 5.2 O que o artigo promete, e o que vamos medir
+
+O artigo diz que, com oito filtros, um falso positivo é "impraticável". Há dois motivos para desconfiar, e por isso o projeto **mede** a taxa em vez de acreditar (errata E4):
+
+1. **As oito portarias não são independentes.** As oito chaves vêm do mesmo endereço. Não são oito sorteios separados.
+2. **Os filtros dos níveis 3 e 4 quase não filtram.** F4 olha só o último octeto. Existem apenas 256 valores possíveis, e uma tabela com um milhão de rotas contém praticamente todos. Uma portaria que diz "talvez" para todo mundo não barra ninguém.
+
+Guarde essa segunda ideia. Ela volta com mais força na seção 6.4, e os números medidos estão na seção 10.
+
+---
+
+## 6. De "endereço exato" para LPM: expansão de prefixos
+
+### 6.1 O buraco do artigo
+
+Releia a seção 5: o ipBF responde "este **endereço exato** foi inserido?". Mas a tabela de rotas tem **prefixos**, não endereços, e a pergunta real é "qual o prefixo mais longo que cobre este endereço?". O artigo não diz como fazer isso.
+
+O projeto fechou essa questão na decisão **D1(b)** de [ipBF.md](ipBF.md): **expansão de prefixos para fronteiras de octeto**.
+
+### 6.2 A ideia: arredondar o comprimento para cima
+
+O ipBF pensa em octetos. Então deixamos na estrutura somente prefixos com comprimento **8, 16, 24 ou 32**. Todo prefixo `/L` é trocado por vários prefixos menores, do próximo comprimento permitido, que juntos cobrem exatamente os mesmos endereços.
+
+`10.1.4.0/22` cobre de 10.1.4.0 a 10.1.7.255. O próximo comprimento permitido é 24. Um /24 cobre 256 endereços, então precisamos de `2^(24−22) = 4` deles:
+
+```text
+10.1.4.0/22   ──►   10.1.4.0/24     todos com o next hop
+                    10.1.5.0/24     do /22 original (300)
+                    10.1.6.0/24
+                    10.1.7.0/24
+```
+
+É como trocar uma nota de 100 por quatro de 25: o valor total é o mesmo, só mudou o formato.
+
+Cada resultado vira uma **entrada**: o par **(endereço com os octetos restantes zerados, comprimento)**. Esse par é a chave tanto dos filtros quanto da tabela hash.
+
+Regra geral: um `/L` vira `2^(B−L)` entradas, onde `B` é o próximo valor em {8, 16, 24, 32} maior ou igual a `L`. Um /24 fica como está (1 entrada). Um /17 vira 128 entradas /24. Um /25 vira 128 entradas /32.
+
+### 6.3 A regra de colisão: quem veio do prefixo mais longo vence
+
+Na tabela de brinquedo existem `10.1.4.0/22 → 300` e `10.1.6.0/23 → 400`. Expandindo os dois:
+
+```text
+10.1.4.0/22 → 300  gera:  10.1.4.0/24   10.1.5.0/24   10.1.6.0/24   10.1.7.0/24
+10.1.6.0/23 → 400  gera:                              10.1.6.0/24   10.1.7.0/24
+                                                      └───── colisão ─────┘
+```
+
+Duas entradas nasceram duas vezes, com next hops diferentes. Qual fica? **A que veio do prefixo original mais longo**, aqui o /23, com next hop 400.
+
+Para ver por quê, pegue o IP `10.1.6.77`. Pela seção 1.4 a resposta correta é 400, porque o /23 é mais específico que o /22. Se a entrada `(10.1.6.0, 24)` ficasse com 300, o programa responderia errado. É o erro mais fácil de cometer nesta implementação, e o gabarito da seção 9 existe em parte para pegá-lo.
+
+A tabela de brinquedo expandida fica com 6 entradas:
+
+| Entrada (endereço, comprimento) | Veio de | Next hop |
+|---|---|---|
+| (10.0.0.0, 8) | /8 | 100 |
+| (10.1.0.0, 16) | /16 | 200 |
+| (10.1.4.0, 24) | /22 | 300 |
+| (10.1.5.0, 24) | /22 | 300 |
+| (10.1.6.0, 24) | /23 (venceu o /22) | 400 |
+| (10.1.7.0, 24) | /23 (venceu o /22) | 400 |
+
+Função: `expand_prefixes` em `src/ipbf_build.cuh`.
+
+### 6.4 O comprimento entra na chave
+
+Há uma armadilha. Suponha que só exista o prefixo `10.0.0.0/24`. Se a chave fosse apenas o endereço, a entrada seria `10.0.0.0`. Agora consulte `10.0.1.5`: na tentativa /16 a chave também seria `10.0.0.0`, e o programa acharia uma rota que não existe.
+
+Por isso a chave é o par **(endereço, comprimento)**, e o comprimento entra no hash como um byte a mais no fim. As chaves dos oito filtros ficam assim (`L` é 8, 16, 24 ou 32):
+
+| Nível | Forward | Reverse |
+|---|---|---|
+| 1 | `o1 o2 o3 o4 L` | `o4 o3 o2 o1 L` |
+| 2 | `o2 o3 o4 L` | `o3 o2 o1 L` |
+| 3 | `o3 o4 L` | `o2 o1 L` |
+| 4 | `o4 L` | `o1 L` |
+
+Como os octetos depois do prefixo estão zerados, várias chaves forward viram **constantes**. Numa entrada /24, `o4` é sempre 0, então a chave de F4 é sempre `0 24`, igual para todas as entradas /24.
+
+| Rodada | Filtros com chave constante | Filtros que carregam a entrada inteira |
+|---|---|---|
+| /32 | nenhum | F1, R1 |
+| /24 | F4 | F1, R1, R2 |
+| /16 | F3, F4 | F1, R1, R2, R3 |
+| /8 | F2, F3, F4 | F1, R1, R2, R3, R4 |
+
+Um filtro com chave constante responde "talvez" sempre. Na v0 testamos todos mesmo assim, para sermos fiéis ao artigo. Pular esses testes é uma otimização possível depois, e teria de ser documentada como desvio.
+
+### 6.5 A consulta: quatro rodadas
+
+Com tudo em fronteiras de octeto, procurar o prefixo mais longo vira procurar **do mais específico para o mais geral**:
+
+```text
+para L em 32, 24, 16, 8:
+    chave = (ip com os bits depois de L zerados, L)
+    se os 8 filtros dizem "talvez" para a chave:
+        se a tabela hash tem a chave:
+            devolve o next hop          ← primeira confirmação = resposta
+devolve NO_ROUTE
+```
+
+**Por que a primeira confirmação é a resposta certa?** Seja `P` o prefixo original mais longo que cobre o IP, e `B` o comprimento para o qual ele foi expandido.
+
+- Nas rodadas **mais longas** que `B` nada é confirmado. Uma entrada ali teria vindo de um prefixo original mais longo que `P` cobrindo o IP, e esse prefixo não existe.
+- Na rodada `B` a entrada existe (foi gerada por `P`), e pela regra de colisão guarda o next hop do prefixo mais longo que a gerou, que é o próprio `P`.
+
+Função: `ipbf_lookup` em `src/ipbf.cuh`.
+
+### 6.6 O preço: a tabela cresce
+
+A expansão multiplica o número de entradas. Estes são os números reais do RIB do projeto:
+
+| Comprimento original | Prefixos | Vira | Entradas únicas |
+|---|---|---|---|
+| /8 | 16 | /8 | 16 |
+| /9 a /16 | 18.450 | /16 | 33.937 |
+| /17 a /24 | 1.140.117 | /24 | 4.498.066 |
+| /25 a /32 | 2.212 | /32 | 113.532 |
+| **Total** | **1.160.795** | | **4.645.551** |
+
+São **4,0 vezes** mais entradas do que prefixos. Antes de resolver as colisões seriam 5.688.683. Quase tudo vira /24, porque 64% dos prefixos já são /24 (746.187) e os /17 a /23 também caem ali. Não há rota padrão (`/0`) nem prefixos mais curtos que /8 neste RIB.
+
+Por isso os filtros e a tabela são dimensionados pelo número de **entradas**, e nunca pelo número de linhas do `prefixes.txt`.
+
+---
+
+## 7. A tabela hash: os escaninhos
+
+### 7.1 Por que o filtro sozinho não basta
+
+1. O filtro só guarda bits. Ele **não tem onde guardar o next hop**.
+2. O filtro pode dar falso positivo. Alguém precisa dar a palavra final.
+
+A tabela hash faz as duas coisas: guarda `(endereço, comprimento) → next hop` e responde com exatidão se a chave existe.
+
+E por que não usar só a tabela? Porque ela é grande (mais de 100 MB aqui), e cada consulta é um acesso aleatório caro à memória. Com até quatro rodadas por IP, a maior parte das tentativas não encontra nada. O filtro, bem menor, elimina a maioria dessas tentativas antes de elas chegarem à tabela.
+
+### 7.2 Como funciona: escaninhos com vizinho
+
+Imagine uma parede de **escaninhos numerados**. Para guardar uma chave:
+
+1. Calcule `hash(chave) % número_de_escaninhos`. Esse é o escaninho "de casa".
+2. Se estiver vazio, guarde ali.
+3. Se estiver ocupado por outra chave (**colisão**), tente o próximo. E o próximo. Depois do último, volte para o primeiro.
+
+Para procurar, faça o mesmo caminho: comece no escaninho de casa e ande até **achar a chave** (encontrou) ou até achar um **escaninho vazio** (não existe, porque se existisse teria sido guardada antes desse vazio).
+
+Isso se chama ***open addressing* com *linear probing*** (decisão D4). Cada escaninho visitado é uma ***probe***.
+
+Cada escaninho (*slot*) tem 12 bytes, três números de 32 bits (decisão D7):
+
+```text
+┌──────────────┬──────────────┬──────────────┐
+│ endereço     │ comprimento  │ next hop     │
+│ uint32       │ uint32       │ uint32       │
+└──────────────┴──────────────┴──────────────┘
+  comprimento == 0 significa "escaninho vazio" (nenhuma entrada real tem comprimento 0)
+```
+
+### 7.3 Exemplo com a tabela de brinquedo
+
+São 6 entradas. Com ***load factor*** (fator de carga) 0,5, a tabela tem `6 / 0,5 = 12` escaninhos. O hash é o mesmo MurmurHash3 sobre os 5 bytes `o1 o2 o3 o4 L`, mas com **outra seed** (aqui 1042), para que a posição na tabela não seja amarrada à posição nos filtros.
+
+| Inserir | `hash % 12` (casa) | Caminho | Fica em |
+|---|---|---|---|
+| (10.0.0.0, 8) | 8 | 8 | 8 |
+| (10.1.0.0, 16) | 3 | 3 | 3 |
+| (10.1.4.0, 24) | 3 | 3 ocupado → 4 | 4 |
+| (10.1.5.0, 24) | 8 | 8 ocupado → 9 | 9 |
+| (10.1.6.0, 24) | 9 | 9 ocupado → 10 | 10 |
+| (10.1.7.0, 24) | 0 | 0 | 0 |
+
+```text
+slot:   0           1  2  3            4            5  6  7  8           9            10           11
+        10.1.7.0/24 ·  ·  10.1.0.0/16  10.1.4.0/24  ·  ·  ·  10.0.0.0/8  10.1.5.0/24  10.1.6.0/24  ·
+        →400              →200         →300                  →100        →300         →400
+```
+
+Procurar `(10.1.6.0, 24)`: a casa é 9. O slot 9 tem `(10.1.5.0, 24)`, que não é a chave. O slot 10 tem a chave: **encontrou, next hop 400**, em 2 probes.
+
+Procurar uma chave que não existe e cuja casa seja 1: o slot 1 está vazio, então **não existe**, em 1 probe.
+
+Função: `table_find` em `src/ipbf.cuh`.
+
+### 7.4 Load factor: espaço contra tempo
+
+O load factor é a fração de escaninhos ocupados. Quanto mais cheia a parede, mais longas as filas de vizinhos. Para linear probing, o número médio de probes é aproximadamente:
+
+| Load factor | Probes quando a chave existe | Probes quando não existe |
+|---|---|---|
+| 0,5 | 1,5 | 2,5 |
+| 0,9 | 5,5 | 50,5 |
+
+O padrão do projeto é 0,5, e o valor é um parâmetro de experimento. O número de escaninhos é exatamente `entradas / load factor` (decisão D8), para que 0,5 signifique de fato 0,5.
+
+No dado real: 4.645.551 entradas ÷ 0,5 = 9.291.102 escaninhos × 12 bytes ≈ **111,5 MB**.
+
+> **Regra do projeto:** a versão serial e a versão CUDA usam **a mesma** tabela, com o mesmo layout e a mesma função de busca. Se a CPU usasse um `std::unordered_map` pronto e a GPU uma tabela feita à mão, a comparação de desempenho não seria justa.
+
+---
+
+## 8. Uma consulta do começo ao fim
+
+Vamos seguir `10.1.6.77` pela estrutura de brinquedo: 6 entradas, oito filtros de 3 × 5 × 7, tabela de 12 escaninhos. Todos os números abaixo foram calculados de verdade.
+
+### Rodada /32
+
+Chave: `(10.1.6.77, 32)`. Nada é zerado.
+
+- **F1** faz o hash de `10 1 6 77 32`, calcula (andar, corredor, sala, interruptor) e encontra o bit **apagado**. Resposta: **não**.
+- A corrente forward para aqui. F2, F3, F4 e toda a corrente reverse **nem são consultados**.
+
+Custo: 1 leitura de memória. A tabela não foi tocada.
+
+### Rodada /24
+
+Chave: `(10.1.6.0, 24)`. O último octeto foi zerado.
+
+| Filtro | Bytes da chave | Hash (seed 42) | andar, corredor, sala | interruptor | Bit |
+|---|---|---|---|---|---|
+| F1 | `10 1 6 0 24` | 1.330.374.382 | 1, 2, 1 | 46 | 1 |
+| F2 | `1 6 0 24` | 2.363.325.908 | 2, 3, 6 | 20 | 1 |
+| F3 | `6 0 24` | 3.389.240.309 | 2, 4, 0 | 53 | 1 |
+| F4 | `0 24` | 2.152.752.288 | 0, 3, 1 | 32 | 1 |
+| R1 | `0 6 1 10 24` | 221.864.281 | 1, 1, 2 | 25 | 1 |
+| R2 | `6 1 10 24` | 3.122.879.353 | 1, 3, 6 | 57 | 1 |
+| R3 | `1 10 24` | 3.441.249.946 | 1, 1, 1 | 26 | 1 |
+| R4 | `10 24` | 3.260.535.024 | 0, 4, 5 | 48 | 1 |
+
+Os oito disseram "talvez", então vamos à tabela. O hash da chave com a seed da tabela dá casa 9. O slot 9 tem outra chave, o slot 10 tem a nossa: **next hop 400**.
+
+Custo da consulta inteira: 9 leituras de filtro e 2 de tabela. Resultado igual ao da seção 1.4.
+
+### Outros dois casos, resumidos
+
+**`10.1.9.9`** (resposta esperada: 200)
+
+| Rodada | Chave | O que acontece |
+|---|---|---|
+| /32 | (10.1.9.9, 32) | F1 diz não |
+| /24 | (10.1.9.0, 24) | F1 diz não |
+| /16 | (10.1.0.0, 16) | os 8 dizem talvez, a tabela confirma no slot 3: **200** |
+
+Uma curiosidade da rodada /24: se não parássemos em F1, veríamos F4, R3 e R4 dizendo "talvez". F4 testa a chave constante `0 24`. R3 testa `1 10 24` e R4 testa `10 24`, que são idênticas às das entradas `10.1.x.0/24` que existem. Esses filtros, sozinhos, não distinguem `10.1.9.0` de `10.1.6.0`. Quem barra é o F1.
+
+**`11.2.3.4`** (resposta esperada: sem rota)
+
+F1 diz "não" nas quatro rodadas. São 4 leituras de filtro, nenhuma visita à tabela, e o resultado é `NO_ROUTE`. É neste caminho que o filtro mais economiza trabalho.
+
+---
+
+## 9. O gabarito: como sabemos que está certo?
+
+### 9.1 A ideia
+
+O ipBF tem muitas partes onde dá para errar: a ordem dos octetos, a expansão, a regra de colisão, a tabela. Para confiar no resultado, comparamos com uma **segunda implementação**, escrita de outro jeito, que resolve o mesmo problema: o ***ground truth***, ou gabarito (decisão D5).
+
+A regra é dura: o resultado do ipBF tem de ser **idêntico ao gabarito em 100% das consultas**. Não vale 99,99%.
+
+### 9.2 A trie binária
+
+O gabarito usa uma **trie binária**: uma árvore em que cada nível corresponde a um bit do endereço. Bit 0, desce para a esquerda. Bit 1, desce para a direita. Cada prefixo é um caminho a partir da raiz, e o nó onde o caminho termina guarda o next hop.
+
+Exemplo com endereços de 4 bits (nos reais são 32) e os prefixos `1* → A`, `10* → B`, `101* → C`, `01* → D`:
+
+```text
+                 (raiz)
+               0 /    \ 1
+              ( )      (A)
+                \ 1   0 /
+                (D)   (B)
+                        \ 1
+                        (C)
+```
+
+Para consultar, descemos seguindo os bits do endereço e **lembramos o último next hop que vimos**:
+
+| Endereço | Caminho | Resposta |
+|---|---|---|
+| `1011` | 1 (vê A) → 0 (vê B) → 1 (vê C) → 1: não há filho | **C** |
+| `1100` | 1 (vê A) → 1: não há filho | **A** |
+| `0110` | 0 (nó sem next hop) → 1 (vê D) → 1: não há filho | **D** |
+| `0011` | 0 (nó sem next hop) → 0: não há filho | **sem rota** |
+
+O último next hop visto é, por construção, o do prefixo mais longo.
+
+### 9.3 Por que ele precisa ser independente
+
+O gabarito só vale alguma coisa se **não compartilhar os erros** do que ele está conferindo. Por isso:
+
+- ele é construído com os prefixos **originais**, sem expansão. Um erro na expansão ou na regra de colisão aparece como divergência;
+- ele não usa hash, nem filtros, nem a tabela. O arquivo dele (`src/lpm_ref.cuh`) não inclui nada do ipBF.
+
+E quem confere o gabarito? Uma terceira implementação, a mais simples possível: **força bruta**. Para cada IP, percorre todos os prefixos e guarda o mais longo que cobre o IP. É lenta demais para 10 milhões de consultas, mas serve para conferir a trie numa amostra.
+
+### 9.4 O que "100% idêntico" prova, e o que não prova
+
+Prova que, **para aquela tabela e aquelas consultas**, o ipBF devolve a resposta correta. Não prova nada sobre consultas que não foram feitas. Por isso a validação combina três coisas:
+
+- **Duas cargas de trabalho** (*workloads*). A `synthetic` sorteia IPs dentro dos prefixos, então sempre há rota. A `random` sorteia IPs quaisquer, e 26,85% deles caem em "sem rota".
+- **Um autoteste** com casos escolhidos a dedo que os sorteios dificilmente pegam: o primeiro e o último endereço de um bloco, um prefixo dentro de outro, um /32, a armadilha da seção 6.4.
+- **Uma rodada com IDs únicos.** Prefixos aninhados costumam ter o mesmo ASN de origem. Nesse caso, casar com o prefixo errado daria o next hop certo por coincidência e o erro passaria. Trocando cada next hop pelo número da linha do prefixo, "idêntico" passa a significar "casou com o prefixo certo".
+
+---
+
+## 10. Como ler a saída do programa
+
+O programa imprime os itens abaixo. Os valores são os da execução real com os parâmetros padrão (`c = 16`, load factor 0,5).
+
+| O que aparece | O que significa | Valor medido |
+|---|---|---|
+| Prefixos carregados | linhas válidas do `prefixes.txt` | 1.160.795 |
+| Entradas após a expansão | quantos pares (endereço, comprimento) existem | 4.645.551 |
+| Por filtro: chaves distintas | quantas chaves diferentes aquele filtro recebeu | de 259 (F4) a 4.645.551 (F1 e R1) |
+| Por filtro: x, y, z e bytes | o tamanho do "prédio" | F1: 103 × 107 × 109, 9,6 MB |
+| Por filtro: bits por item real | tamanho ÷ chaves distintas | F1: 16,55. Nos filtros minúsculos fica bem acima de `c`, por causa do mínimo 3 × 5 × 7 |
+| Por filtro: *fill ratio* | fração de bits acesos, medida e esperada | F1: 5,87% medido, 5,86% esperado. Se ficassem longe, o hash não estaria espalhando bem |
+| Tabela: capacidade, bytes, probes | tamanho e comprimento das filas | 9.291.102 slots, 106 MiB, média de 1,50 probe |
+| Validação | consultas idênticas ao gabarito ÷ total | **10.000.000 / 10.000.000** nas duas cargas |
+| Fração sem rota | quantas consultas deram `NO_ROUTE` | 0% na synthetic, 26,85% na random |
+| Tempo: mediana e IQR | ver abaixo | só na build de release |
+| Vazão | milhões de consultas por segundo (Mlookups/s) | o número que a GPU vai tentar bater |
+
+**Mediana de 30 e IQR.** O tempo de um programa varia de uma execução para outra, porque o sistema operacional faz outras coisas ao mesmo tempo. Então rodamos 30 vezes, depois de algumas rodadas de aquecimento, e reportamos a **mediana**, o valor do meio, que não é distorcida por uma execução azarada. O **IQR** (intervalo interquartil) é a distância entre o 1º e o 3º quartil, e mostra o quanto as medições variaram.
+
+**Taxa de falsos positivos.** Definição do projeto: de todas as vezes em que os oito filtros disseram "talvez", em que fração a tabela respondeu "não existe"? Esse número sai da build de estatísticas (`make stats`), que conta eventos dentro do lookup. **Builds com contadores nunca são cronometradas**, porque contar deixa o programa mais lento.
+
+### 10.1 A saída real, comentada
+
+Relatório dos filtros e da tabela (`./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin`):
+
+```text
+Expansion (D1b): 1160795 prefixes -> 5688683 raw -> 4645551 unique entries (x4.00)
+  /8: 16 | /16: 33937 | /24: 4498066 | /32: 113532
+ipBF filters (target 16.00 bits/item, filter seed 42):
+  filter distinct keys     x     y     z        bytes  bits/item       fill   expected
+  F1           4645551   103   107   109      9610312      16.55    5.8665%    5.8635%
+  F2            179037    31    37    41       376216      16.81    5.7702%    5.7751%
+  F3             54312    23    29    31       165416      24.37    4.0239%    4.0211%
+  F4               259     3     5     7          840      25.95    3.7946%    3.7808%
+  R1           4645551   103   107   109      9610312      16.55    5.8668%    5.8635%
+  R2           4533593   103   107   109      9610312      16.96    5.7293%    5.7263%
+  R3             61576    23    29    31       165416      21.49    4.5476%    4.5465%
+  R4               541     5     7    11         3080      45.55    2.1672%    2.1717%
+  total filter bytes: 29541904 (28.17 MiB)
+Hash table (table seed 1042): 9291102 slots x 12 B = 111493224 bytes (106.33 MiB), load factor 0.5000
+  probes to find a stored key: average 1.500, maximum 47
+```
+
+O que dá para ler aí:
+
+- **Só três filtros são grandes:** F1, R1 e R2, com 9,6 MB cada. Os outros cinco somam menos de 1 MB. F4 tem apenas 259 chaves distintas e ocupa 840 bytes.
+- **O hash espalha bem:** em todos os filtros o *fill* medido bate com o esperado até a segunda casa decimal.
+- **O "cerca de 16 bits por item" é aproximado:** os primos consecutivos dão saltos, então F1 ficou com 16,55 e os filtros pequenos com bem mais.
+- **A tabela se comporta como a teoria diz:** média de 1,500 probe por chave guardada, igual ao 1,5 da seção 7.4.
+
+Contadores da build de estatísticas (`make stats`), carga `synthetic`, 10 milhões de consultas. Cada linha é uma rodada, cada coluna diz em qual filtro a corrente parou:
+
+```text
+round         F1         F2         F3         F4         R1         R2         R3         R4     passed
+/32      9396045     547329       5622          0      29854       1725        103          4      19318
+/24       114384          0          0          0       6462        406         21          0    9859410
+/16          101          0          0          0          3          0          0          0     121177
+/8             0          0          0          0          0          0          0          0        104
+```
+
+- **F1 faz quase todo o trabalho.** Na rodada /32 ele barra 94% das consultas na primeira leitura (9.396.045 de 10 milhões). É o que a seção 3.4 prevê: com 5,87% dos bits acesos, uns 6% passam por engano.
+- **F2, F3 e F4 não barram ninguém nas rodadas /24, /16 e /8** (as colunas de zeros). São as chaves constantes e os filtros saturados da seção 6.4, agora medidos.
+- **98,6% das consultas terminam na rodada /24**, porque quase todas as entradas são /24.
+
+| Medida | synthetic | random |
+|---|---|---|
+| Consultas idênticas ao gabarito | 10.000.000 / 10.000.000 | 10.000.000 / 10.000.000 |
+| Sem rota | 0% | 26,85% |
+| Palavras de filtro lidas por consulta | 9,08 | 8,51 |
+| Vezes em que os 8 filtros disseram "talvez" | 10.000.009 | 7.315.703 |
+| Dessas, falsos positivos | 9 | 332 |
+| Taxa de falsos positivos | 0,00009% | 0,0045% |
+| Probes na tabela por consulta | 1,49 | 0,86 |
+
+A taxa de falsos positivos do conjunto dos oito filtros é muito baixa, mas **não é zero**: o "impraticável" do artigo vira "raro" quando se mede. E nenhum desses falsos positivos mudou uma resposta, porque a tabela conferiu todos.
+
+**Tempo (medição preliminar).** Mediana de 30 execuções depois de 3 aquecimentos, com 10 milhões de consultas:
+
+| Carga | Mediana | IQR | Vazão |
+|---|---|---|---|
+| synthetic | 4.794 ms | 1.101 ms | 2,09 Mlookups/s |
+| random | 6.885 ms | 891 ms | 1,45 Mlookups/s |
+
+O IQR está alto (13% a 23% da mediana), sinal de que a máquina não estava ociosa durante a medição. Antes de usar esses números no relatório, repita com o notebook na tomada e sem outros programas rodando.
+
+---
+
+## 11. Mapa do código
+
+Sugestão de ordem de leitura:
+
+| Ordem | Arquivo | O que tem | Seções deste guia |
+|---|---|---|---|
+| 1 | `src/io.cuh` | leitura do `prefixes.txt` e do `queries.bin` (já existe) | 1 |
+| 2 | `src/murmur3.cuh` | a função de hash | 2 |
+| 3 | `src/ipbf.cuh` | chaves dos filtros, índice 3D, teste de bit, busca na tabela e `ipbf_lookup` | 4, 5, 6.5, 7 |
+| 4 | `src/ipbf_build.cuh` | expansão, escolha dos primos, construção dos filtros e da tabela | 4.4, 6, 7 |
+| 5 | `src/lpm_ref.cuh` | o gabarito: trie binária e força bruta | 9 |
+| 6 | `src/selftest.cuh` | o autoteste com casos escolhidos a dedo | 9.4 |
+| 7 | `src/bench.cuh` | repetições, mediana, IQR e gravação do CSV | 10 |
+| 8 | `src/main.cu` | junta tudo: carrega, constrói, valida e mede | 0 |
+
+Dois detalhes da estrutura:
+
+- **Tudo é compilado como um arquivo só** (`src/main.cu`). Os `.cuh` são cabeçalhos com funções `inline`.
+- Os itens 2 e 3 são o **código compartilhado**: as mesmas funções serão usadas pela CPU agora e pela GPU na v1.
+
+---
+
+## 12. O que muda na GPU (prévia da v1)
+
+Só para você saber onde isto vai dar. Nada desta seção é necessário para entender a v0.
+
+- **Serial** significa uma consulta de cada vez, num único núcleo da CPU: um laço `for` sobre os 10 milhões de IPs. É a base de comparação.
+- **Na GPU**, cada consulta vira uma *thread*. Como as consultas são independentes (ninguém escreve nos filtros nem na tabela durante a busca), milhares rodam ao mesmo tempo.
+- **`__host__ __device__`** é a marca que diz ao compilador CUDA: "compile esta função para a CPU *e* para a GPU". É assim que garantimos que as duas versões executam exatamente o mesmo hash, o mesmo índice e a mesma busca na tabela.
+- **Os filtros e a tabela são construídos na CPU** e copiados uma única vez para a memória da GPU. A GPU só lê.
+- **O gargalo esperado é a memória, não a conta.** Cada teste de filtro lê uma palavra de 8 bytes num lugar imprevisível de um vetor de vários megabytes. A cache L2 da GTX 1050 Ti tem só 1 MiB, então quase toda leitura vai buscar o dado na memória principal da placa.
+- **A parada antecipada tem um custo na GPU.** As threads rodam em grupos de 32, os *warps*, que executam a mesma instrução juntos. Se metade do grupo já parou e a outra metade continua, as que pararam ficam esperando. Isso se chama divergência, e é um dos efeitos que o projeto vai medir.
+
+---
+
+## 13. Glossário
+
+| Termo | Significado |
+|---|---|
+| **ASN** | número que identifica uma organização na internet. Aqui faz o papel de next hop. |
+| **Bits por item (`c`)** | tamanho do filtro em bits dividido pelo número de chaves distintas. |
+| **Bloom filter** | vetor de bits que responde "não, com certeza" ou "talvez". |
+| **CIDR** | a notação `endereço/comprimento`, como `10.1.0.0/16`. |
+| **Colisão** | duas chaves diferentes que caem na mesma posição. |
+| **Entrada (*entry*)** | o par (endereço, comprimento) depois da expansão. É a chave dos filtros e da tabela. |
+| **Expansão de prefixos** | trocar um `/L` por vários prefixos do próximo comprimento em {8, 16, 24, 32}. |
+| **Falso positivo (FP)** | o filtro diz "talvez" para algo que não está no conjunto. |
+| ***Fill ratio*** | fração de bits acesos num filtro. |
+| ***Forward* / *reverse*** | as duas ordens de leitura dos octetos (F1 a F4 e R1 a R4). |
+| ***Ground truth*** | o gabarito: implementação independente e exata usada para conferir. |
+| **Hash** | função que transforma bytes num número que parece aleatório, mas é determinístico. |
+| **IQR** | intervalo interquartil, medida de variação das medições. |
+| ***Linear probing*** | na colisão, tentar o escaninho seguinte. |
+| ***Load factor*** | fração de escaninhos ocupados na tabela hash. |
+| **LPM** | *longest prefix match*: vale o prefixo mais longo que cobre o endereço. |
+| **Máscara** | operação que zera os bits depois do prefixo. |
+| ***Next hop*** | para onde o roteador manda o pacote. |
+| **`NO_ROUTE`** | `0xFFFFFFFF`, a resposta para "nenhum prefixo cobre este IP". |
+| **Octeto** | um dos quatro grupos de 8 bits do endereço IPv4. |
+| **Prefixo** | os primeiros `L` bits de um endereço. Identifica um bloco. |
+| ***Probe*** | cada escaninho visitado numa busca na tabela. |
+| **RIB** | a tabela de rotas completa de um roteador. O RouteViews publica cópias. |
+| **Rodada** | uma das até quatro tentativas de uma consulta: /32, /24, /16, /8. |
+| ***Seed*** | número que parametriza o hash. Seeds diferentes dão hashes sem relação entre si. |
+| **Trie** | árvore em que cada nível corresponde a um bit (ou símbolo) da chave. |
+| ***Workload*** | o conjunto de consultas usado num experimento (synthetic, random, caida). |
+
+---
+
+## 14. Perguntas de revisão
+
+Tente responder antes de abrir cada resposta.
+
+**1.** Na tabela de brinquedo, qual é o next hop de `10.1.5.200`?
+
+<details><summary>Resposta</summary>
+
+300. Os prefixos /8, /16 e /22 cobrem o IP. O /23 não cobre, porque `10.1.6.0/23` vai de 10.1.6.0 a 10.1.7.255. O mais longo é o /22.
+</details>
+
+**2.** Os oito filtros disseram "talvez" para uma chave. Posso devolver o next hop direto?
+
+<details><summary>Resposta</summary>
+
+Não, por dois motivos. O filtro não guarda next hop nenhum, só bits. E o "talvez" pode ser um falso positivo. Quem confirma e fornece o next hop é a tabela hash.
+</details>
+
+**3.** Um filtro disse "não". Pode ser engano?
+
+<details><summary>Resposta</summary>
+
+Não. Bits só são ligados, nunca desligados. Se a chave tivesse sido inserida, o bit dela estaria ligado. Bloom filter não tem falso negativo.
+</details>
+
+**4.** Por que as dimensões de um filtro 3D não podem ser 7 × 7 × 11?
+
+<details><summary>Resposta</summary>
+
+Porque o andar e o corredor seriam os dois `h % 7`, sempre iguais. Só 7 × 11 = 77 das 539 salas seriam usadas, e o filtro teria muito mais falsos positivos do que o tamanho indica.
+</details>
+
+**5.** Em quais entradas o prefixo `192.168.0.0/14` é expandido?
+
+<details><summary>Resposta</summary>
+
+O próximo comprimento permitido é 16, então são `2^(16−14) = 4` entradas: (192.168.0.0, 16), (192.169.0.0, 16), (192.170.0.0, 16) e (192.171.0.0, 16).
+</details>
+
+**6.** Quantas entradas gera um único prefixo /25? E um /24?
+
+<details><summary>Resposta</summary>
+
+O /25 vai para /32 e gera `2^(32−25) = 128` entradas. O /24 já está numa fronteira de octeto e gera 1.
+</details>
+
+**7.** Dois prefixos, `20.0.0.0/20 → 7` e `20.0.8.0/21 → 9`, geram ambos a entrada (20.0.9.0, 24). Com qual next hop ela fica, e por quê?
+
+<details><summary>Resposta</summary>
+
+Com 9. O /21 é o prefixo original mais longo, e pelo LPM qualquer IP em 20.0.9.x deve seguir o /21. Se a entrada ficasse com 7, o resultado divergiria do gabarito.
+</details>
+
+**8.** Na rodada /16, quais filtros recebem uma chave constante?
+
+<details><summary>Resposta</summary>
+
+F3 (chave `0 0 16`) e F4 (chave `0 16`). Numa chave /16, `o3` e `o4` estão zerados, então essas chaves são iguais para qualquer IP.
+</details>
+
+**9.** Por que o gabarito é construído com os prefixos originais e não com as entradas expandidas?
+
+<details><summary>Resposta</summary>
+
+Para ser independente. Se ele usasse as entradas expandidas, um erro na expansão ou na regra de colisão estaria presente dos dois lados e a comparação daria "idêntico" mesmo com a resposta errada.
+</details>
+
+**10.** Se a taxa de falsos positivos dobrar, o que muda no resultado das consultas? E no tempo?
+
+<details><summary>Resposta</summary>
+
+No resultado, nada: todo "talvez" é conferido na tabela. No tempo, piora, porque haverá mais visitas inúteis à tabela, e cada uma é um acesso aleatório caro à memória.
+</details>
