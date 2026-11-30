@@ -25,6 +25,12 @@
 #include "gpu.cuh"
 #include "selftest.cuh"
 
+// CSV label of a version. A binary built with 16-byte table slots says so,
+// because the slot layout is a compile-time choice shared by CPU and GPU.
+static std::string layout_label(const std::string& version) {
+    return IPBF_SLOT_BYTES == 16 ? version + "+s16" : version;
+}
+
 // ---------------------------------------------------------------------------
 // Serial ipBF (v0)
 // ---------------------------------------------------------------------------
@@ -32,7 +38,7 @@
 static void serial_lookup(const IpbfView& view, const std::vector<uint32_t>& ips,
                           std::vector<uint32_t>& out IPBF_STATS_PARAM) {
     const size_t n = ips.size();
-    for (size_t q = 0; q < n; ++q) out[q] = ipbf_lookup(view, ips[q] IPBF_STATS_ARG);
+    for (size_t q = 0; q < n; ++q) out[q] = ipbf_lookup<IPBF_BASE>(view, ips[q] IPBF_STATS_ARG);
 }
 
 #ifndef IPBF_STATS   // only the timed build uses it
@@ -111,8 +117,9 @@ struct Options {
     std::string facts_csv;        // long-format companion file (counters, sizes, occupancy)
     bool time_truth = false;      // time the ground-truth trie instead of the serial ipBF
     bool selftest = false;
-    bool gpu = false;             // time the CUDA kernel (v1) instead of the serial ipBF
-    int threads_per_block = 256;
+    bool gpu = false;             // time a CUDA kernel instead of the serial ipBF
+    std::string gpu_version = "v1";
+    int threads_per_block = 0;    // 0 = the version's default
 };
 
 static void usage(const char* prog) {
@@ -135,8 +142,9 @@ static void usage(const char* prog) {
             "  --check-truth N     check the ground truth by brute force on N queries\n"
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
-            "  --gpu               time the CUDA kernel (v1) instead of the serial ipBF (CSV version: v1)\n"
-            "  --threads-per-block N   threads per block for --gpu (default 256, at most 1024)\n",
+            "  --gpu [VERSION]     time a CUDA kernel instead of the serial ipBF: v1 (default), v2, v3a,\n"
+            "                      v3a-shared, v3b. The CSV version column gets the same label.\n"
+            "  --threads-per-block N   threads per block for --gpu (default: the version's own, at most 1024)\n",
             prog, prog);
 }
 
@@ -166,7 +174,10 @@ static Options parse_args(int argc, char** argv) {
         if (a == "--selftest") o.selftest = true;
         else if (a == "--unique-ids") o.unique_ids = true;
         else if (a == "--time-truth") o.time_truth = true;
-        else if (a == "--gpu") o.gpu = true;
+        else if (a == "--gpu") {
+            o.gpu = true;   // optional version label: --gpu v2
+            if (i + 1 < argc && find_gpu_version(argv[i + 1])) o.gpu_version = argv[++i];
+        }
         else if (a == "--threads-per-block") o.threads_per_block = atoi(value());
         else if (a == "--bits-per-item") o.build.bits_per_item = atof(value());
         else if (a == "--load-factor") o.build.load_factor = atof(value());
@@ -193,7 +204,8 @@ static Options parse_args(int argc, char** argv) {
     }
     if (!o.selftest && positional < 2) { usage(argv[0]); exit(1); }
     if (o.reps < 1 || o.warmup < 0) { fprintf(stderr, "--reps must be >= 1 and --warmup >= 0\n"); exit(1); }
-    if (o.threads_per_block < 1 || o.threads_per_block > 1024) { fprintf(stderr, "--threads-per-block must be 1..1024\n"); exit(1); }
+    if (o.threads_per_block < 0 || o.threads_per_block > 1024) { fprintf(stderr, "--threads-per-block must be 1..1024\n"); exit(1); }
+    if (o.threads_per_block == 0) o.threads_per_block = find_gpu_version(o.gpu_version)->threads;
     if (o.prefix_sample < 1) { fprintf(stderr, "--prefix-sample must be >= 1\n"); exit(1); }
     if (o.gpu && o.time_truth) { fprintf(stderr, "--gpu and --time-truth are exclusive\n"); exit(1); }
     return o;
@@ -233,21 +245,22 @@ static int run_v1_stats(const Options& opt, const IpbfIndex& index, const std::v
     static const char* const round_name[IPBF_NUM_ROUNDS] = {"/32", "/24", "/16", "/8"};
     const size_t n = queries.size();
     if (n > 0x7FFFFFFFull) { fprintf(stderr, "batch too large for one kernel launch\n"); return 1; }
+    const GpuVersion* version = find_gpu_version(opt.gpu_version);
     const DeviceIndex device(index);
-    GpuRun gpu(n, opt.threads_per_block);
+    GpuRun gpu(n, version->kernel, opt.threads_per_block);
     std::vector<uint32_t> out(n, 0u);
     const LookupStats g = gpu.run_stats(device, queries.data(), out.data());
 
     size_t mismatches = 0;
     for (size_t q = 0; q < n; ++q) mismatches += out[q] != truth[q];
-    printf("Validation: GPU v1 (stats kernel) vs ground truth: %zu / %zu identical | %d threads per block\n",
-           n - mismatches, n, opt.threads_per_block);
+    printf("Validation: GPU %s (stats kernel) vs ground truth: %zu / %zu identical | %d threads per block\n",
+           version->label, n - mismatches, n, opt.threads_per_block);
     if (mismatches) { fprintf(stderr, "VALIDATION FAILED: %zu mismatch(es)\n", mismatches); return 1; }
 
     const bool counters_equal = std::memcmp(&g, &cpu, offsetof(LookupStats, active_lanes)) == 0;
     printf("GPU counters vs CPU counters: %s\n", counters_equal ? "identical" : "DIFFERENT");
     if (!counters_equal) {
-        print_stats(g, n, "GPU v1");
+        print_stats(g, n, version->label);
         fprintf(stderr, "COUNTER CHECK FAILED: the GPU instrumentation disagrees with the CPU\n");
         return 1;
     }
@@ -288,7 +301,7 @@ static int run_v1_stats(const Options& opt, const IpbfIndex& index, const std::v
 
     if (!opt.facts_csv.empty()) {
         FactsWriter fw(opt.facts_csv, row);
-        fw.set_version("v1", opt.threads_per_block);
+        fw.set_version(layout_label(version->label), opt.threads_per_block);
         write_counter_facts(fw, g, true);
         fw.write("lanes_consistent", -1, -1, lanes_consistent ? 1.0 : 0.0);
     }
@@ -308,15 +321,18 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
                   const std::vector<uint32_t>& truth, CsvRow row) {
     const size_t n = queries.size();
     if (n > 0x7FFFFFFFull) { fprintf(stderr, "batch too large for one kernel launch\n"); return 1; }
+    const GpuVersion* version = find_gpu_version(opt.gpu_version);
+    const std::string label = layout_label(version->label);
     const DeviceIndex device(index);
-    GpuRun gpu(n, opt.threads_per_block);
+    GpuRun gpu(n, version->kernel, opt.threads_per_block);
     std::vector<uint32_t> out(n, 0u);
-    const Occupancy occ = kernel_occupancy(opt.threads_per_block);
+    printf("GPU %s: %s\n", label.c_str(), version->summary);
+    const Occupancy occ = kernel_occupancy(version->kernel, device, opt.threads_per_block);
     printf("Theoretical occupancy: %d block(s) of %d threads per SM = %.0f%% of %d thread slots\n",
            occ.blocks_per_sm, opt.threads_per_block, 100.0 * occ.fraction, occ.max_threads_per_sm);
     if (!opt.facts_csv.empty()) {
         FactsWriter fw(opt.facts_csv, row);
-        fw.set_version("v1", opt.threads_per_block);
+        fw.set_version(label, opt.threads_per_block);
         fw.write("occupancy_blocks_per_sm", -1, -1, occ.blocks_per_sm);
         fw.write("occupancy_fraction", -1, -1, occ.fraction);
     }
@@ -331,7 +347,7 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
                     (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, out[q], truth[q]);
         }
     }
-    printf("Validation: GPU v1 vs ground truth: %zu / %zu identical (%.4f%%) | %d threads per block\n",
+    printf("Validation: GPU %s vs ground truth: %zu / %zu identical (%.4f%%) | %d threads per block\n", label.c_str(),
            n - mismatches, n, 100.0 * static_cast<double>(n - mismatches) / static_cast<double>(n),
            opt.threads_per_block);
     if (mismatches) {
@@ -351,7 +367,7 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
         total.push_back(t.total);
     }
     const TimingSummary sh = summarize(h2d), sk = summarize(kernel), sd = summarize(d2h), st = summarize(total);
-    printf("GPU v1 over %d runs after %d warm-up(s), median ms (IQR):\n", opt.reps, opt.warmup);
+    printf("GPU %s over %d runs after %d warm-up(s), median ms (IQR):\n", label.c_str(), opt.reps, opt.warmup);
     printf("  H2D %.3f (%.3f) | kernel %.3f (%.3f) | D2H %.3f (%.3f) | total %.3f (%.3f)\n", sh.median, sh.iqr(),
            sk.median, sk.iqr(), sd.median, sd.iqr(), st.median, st.iqr());
     printf("Throughput: kernel %.3f Mlookups/s | end to end %.3f Mlookups/s\n",
@@ -359,7 +375,7 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
 
     if (!opt.csv.empty()) {
         CsvWriter csv(opt.csv);
-        row.version = "v1";
+        row.version = label;
         row.threads_per_block = opt.threads_per_block;
         for (size_t r = 0; r < times.size(); ++r) {
             row.rep = static_cast<int>(r);
@@ -466,7 +482,7 @@ int main(int argc, char** argv) {
 
     CsvRow row;
     row.experiment = opt.experiment;
-    row.version = "serial";
+    row.version = layout_label("serial");
     row.workload = opt.workload;
     row.batch_size = queries.size();
     row.bits_per_item = opt.build.bits_per_item;
@@ -474,7 +490,7 @@ int main(int argc, char** argv) {
     row.num_entries = index.num_entries;
     row.filter_bytes = index.filter_bytes();
 
-    if (opt.gpu) row.version = "v1";
+    if (opt.gpu) row.version = layout_label(opt.gpu_version);
     if (!opt.facts_csv.empty()) {
         // Sizes that the plots and the false-positive estimates need.
         FactsWriter fw(opt.facts_csv, row);
@@ -489,7 +505,7 @@ int main(int argc, char** argv) {
             fw.write("filter_bits_set", -1, f, static_cast<double>(index.info[f].bits_set));
         }
     }
-    row.version = "serial";
+    row.version = layout_label("serial");
 
 #ifdef IPBF_STATS
     // 5a. Instrumented build: counters only, never timings.

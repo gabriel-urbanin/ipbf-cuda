@@ -10,7 +10,7 @@ DBGFLAGS  := -O0 -g -G -std=c++17 $(ARCH) -Wno-deprecated-gpu-targets
 
 BIN := bin
 
-.PHONY: all check lookup selftest stats debug memcheck ptxas plots clean
+.PHONY: all check lookup selftest stats slot16 debug memcheck ptxas plots clean
 
 all: lookup
 
@@ -40,6 +40,14 @@ $(BIN)/ip_lookup_stats: src/main.cu src/*.cuh | $(BIN)
 	$(NVCC) $(NVFLAGS) -DIPBF_STATS src/main.cu -o $@
 
 stats: $(BIN)/ip_lookup_stats
+
+# Layout variant measured in v2: 16-byte hash-table slots (padded so a slot
+# never straddles a 32-byte memory sector) for both the CPU and the GPU.
+# Its CSV version labels get a "+s16" suffix.
+$(BIN)/ip_lookup_slot16: src/main.cu src/*.cuh | $(BIN)
+	$(NVCC) $(NVFLAGS) -DIPBF_SLOT_BYTES=16 src/main.cu -o $@
+
+slot16: $(BIN)/ip_lookup_slot16
 
 debug: src/main.cu src/*.cuh | $(BIN)
 	$(NVCC) $(DBGFLAGS) src/main.cu -o $(BIN)/ip_lookup_dbg

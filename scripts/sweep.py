@@ -6,6 +6,7 @@
     python3 scripts/sweep.py e3            # bits per item (v1, serial, counters)
     python3 scripts/sweep.py e3b           # table size, one prefix in K (v1, serial, counters)
     python3 scripts/sweep.py e4            # counters and divergence at the defaults
+    python3 scripts/sweep.py versions      # every GPU version back to back, and the 16-byte-slot layout
     python3 scripts/sweep.py all --dry-run # list every point and whether it is done
 
 The sweep is resumable: every finished point is logged in
@@ -29,6 +30,7 @@ RESULTS = os.path.join(ROOT, "results")
 MANIFEST = os.path.join(RESULTS, "sweep_manifest.jsonl")
 RELEASE = os.path.join("bin", "ip_lookup")
 STATS = os.path.join("bin", "ip_lookup_stats")
+SLOT16 = os.path.join("bin", "ip_lookup_slot16")
 PREFIXES = os.path.join("data", "processed", "prefixes.txt")
 QUERIES = {
     "synthetic": os.path.join("data", "processed", "queries.bin"),
@@ -39,6 +41,7 @@ THREADS_PER_BLOCK = [64, 128, 256, 512, 1024]
 BATCHES = [10_000, 30_000, 100_000, 300_000, 1_000_000, 3_000_000, 10_000_000]
 BITS_PER_ITEM = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64]
 PREFIX_SAMPLES = [1, 4, 16, 64, 256, 1024]
+GPU_VERSIONS = ["v1", "v2", "v3a", "v3a-shared", "v3b"]   # measured back to back by the `versions` sweep
 SERIAL_BATCH_IN_SIZE_SWEEPS = 1_000_000   # serial runs of E3/E3b use fewer queries (time budget)
 
 
@@ -88,11 +91,25 @@ def points_e3b(workloads):
     return size_sweep("e3b", workloads, [(f"sample={k}", ["--prefix-sample", str(k)]) for k in PREFIX_SAMPLES])
 
 
+def points_versions(workloads):
+    """Every GPU version at the full batch, then the 16-byte-slot layout (GPU and CPU)."""
+    out = []
+    for w in workloads:
+        for v in GPU_VERSIONS:
+            out.append(point("versions", w, v, "default", RELEASE, ["--gpu", v], facts=True))
+        out.append(point("versions", w, "v2+s16", "default", SLOT16, ["--gpu", "v2"], facts=True))
+        lim = ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]
+        out.append(point("versions", w, "serial", "default", RELEASE, lim))
+        out.append(point("versions", w, "serial+s16", "default", SLOT16, lim))
+    return out
+
+
 def points_e4(workloads):
     return [point("e4", w, "counters", "default", STATS, ["--gpu"], timed=False, facts=True) for w in workloads]
 
 
-SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b}
+SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b,
+          "versions": points_versions}
 
 
 def sh(cmd):
@@ -129,7 +146,8 @@ def main():
     a = ap.parse_args()
 
     workloads = a.workload or list(QUERIES)
-    names = list(SWEEPS) if a.sweep == "all" else [a.sweep]
+    campaign = ["e4", "e5", "e1", "e3", "e3b"]   # `all` is the v1 campaign; `versions` is run on its own
+    names = campaign if a.sweep == "all" else [a.sweep]
     todo = [p for n in names for p in SWEEPS[n](workloads)]
 
     commit, dirty = current_commit()
@@ -145,7 +163,7 @@ def main():
     if dirty and not a.allow_dirty:
         sys.exit("src/ or the Makefile has uncommitted changes: commit first, so the rows get a clean commit tag "
                  "(or pass --allow-dirty for a throwaway run).")
-    for target in (RELEASE, STATS):
+    for target in sorted({p["args"][0] for p in todo} | {RELEASE, STATS}):
         if subprocess.run(["make", "-q", target], cwd=ROOT).returncode != 0:
             sys.exit(f"{target} is missing or out of date: run `make` and `make stats` first.")
     os.makedirs(RESULTS, exist_ok=True)

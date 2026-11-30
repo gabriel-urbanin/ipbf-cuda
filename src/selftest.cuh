@@ -31,21 +31,22 @@ struct SelfTest {
 };
 
 // The stats build adds a counter argument to the lookup functions.
+template <unsigned FEAT>
 inline uint32_t selftest_lookup(const IpbfView& v, uint32_t ip) {
 #ifdef IPBF_STATS
     LookupStats st{};
-    return ipbf_lookup(v, ip, &st);
+    return ipbf_lookup<FEAT>(v, ip, &st);
 #else
-    return ipbf_lookup(v, ip);
+    return ipbf_lookup<FEAT>(v, ip);
 #endif
 }
 
 inline bool selftest_table_find(const IpbfView& v, uint32_t addr, uint32_t len, uint32_t* next_hop) {
 #ifdef IPBF_STATS
     LookupStats st{};
-    return table_find(v, addr, len, next_hop, &st);
+    return table_find<IPBF_BASE>(v, addr, len, next_hop, &st);
 #else
-    return table_find(v, addr, len, next_hop);
+    return table_find<IPBF_BASE>(v, addr, len, next_hop);
 #endif
 }
 
@@ -122,10 +123,39 @@ inline void selftest_keys(SelfTest& t) {
     // Worked example of docs/LEARNING_GUIDE.md, section 8.
     const uint32_t h = murmur3_32(ipbf_filter_key(st_ip(10, 1, 6, 0), 24, 0), ipbf_key_bytes(0), 42);
     t.expect(h == 1330374382u, "guide example: F1 hash of (10.1.6.0, 24) is %u", h);
-    const FilterDims d{3, 5, 7, 0};
+    const FilterDims d{3, 5, 7, 0, ipbf_reciprocal(3), ipbf_reciprocal(5), ipbf_reciprocal(7)};
     t.expect(bf3d_word_index(d, h) == 50u && (h & 63u) == 46u, "guide example: F1 word %u, bit %u",
              bf3d_word_index(d, h), h & 63u);
     t.expect(table_home(st_ip(10, 1, 6, 0), 24, 1042, 12) == 9u, "guide example: table home slot");
+}
+
+// --- 2b. Remainder by multiplication must equal the remainder by division ---
+inline void selftest_fastmod(SelfTest& t) {
+    // Divisors the program can use: every filter dimension the prime rule can
+    // pick, small values, and table capacities of all sizes.
+    std::vector<uint32_t> divisors = odd_primes_up_to(2000);
+    for (uint32_t d = 1; d <= 64; ++d) divisors.push_back(d);
+    for (uint32_t d : {105u, 1000u, 65535u, 65536u, 65537u, 9291102u, 4890054u, 0x7FFFFFFFu, 0x80000000u,
+                       0x80000001u, 0xFFFFFFFEu, 0xFFFFFFFFu})
+        divisors.push_back(d);
+    uint32_t x = 0x9E3779B9u;
+    int bad = 0;
+    for (uint32_t d : divisors) {
+        const uint32_t m = ipbf_reciprocal(d);
+        auto check = [&](uint32_t a) {
+            if (ipbf_fastmod(a, d, m) != a % d && ++bad <= 5)
+                fprintf(stderr, "  FAIL: fastmod(%u, %u) = %u, expected %u\n", a, d, ipbf_fastmod(a, d, m), a % d);
+        };
+        for (uint32_t a : {0u, 1u, d - 1u, d, d + 1u, 2u * d - 1u, 2u * d, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu})
+            check(a);
+        const uint32_t top = 0xFFFFFFFFu / d * d;     // largest multiple of d, and its neighbours
+        check(top - 1u); check(top); check(top + 1u);
+        for (int i = 0; i < 20000; ++i) {
+            x = x * 1664525u + 1013904223u;
+            check(x);
+        }
+    }
+    t.expect(bad == 0, "ipbf_fastmod differs from %% in %d case(s)", bad);
 }
 
 // --- 3. Prime chooser ---------------------------------------------------------
@@ -212,14 +242,17 @@ inline void selftest_scenario(SelfTest& t, const char* name, const std::vector<P
     }
 
     for (const StExpected& e : expected) {
-        const uint32_t got = selftest_lookup(view, e.ip);
+        const uint32_t got = selftest_lookup<IPBF_BASE>(view, e.ip);
         t.expect(got == e.next_hop, "%s: ip 0x%08X: ipBF %u, expected %u", name, e.ip, got, e.next_hop);
     }
     for (uint32_t ip : selftest_queries(prefixes, expected)) {
-        const uint32_t a = selftest_lookup(view, ip);
+        const uint32_t a = selftest_lookup<IPBF_BASE>(view, ip);
         const uint32_t b = trie.lookup(ip);
         const uint32_t c = lpm_bruteforce(prefixes, ip);
         t.expect(a == b && b == c, "%s: ip 0x%08X: ipBF %u, trie %u, brute force %u", name, ip, a, b, c);
+        // The optimized arithmetic and load paths must give the baseline's answer (host side).
+        const uint32_t o = selftest_lookup<IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD>(view, ip);
+        t.expect(o == a, "%s: ip 0x%08X: optimized lookup %u, baseline %u", name, ip, o, a);
     }
     printf("  %-34s %4zu prefixes -> %5zu entries  %s\n", name, prefixes.size(), entries.size(),
            t.failures == failures_before ? "ok" : "FAILED");
@@ -231,8 +264,9 @@ inline int run_selftest() {
     printf("Self-test\n");
     selftest_murmur(t);
     selftest_keys(t);
+    selftest_fastmod(t);
     selftest_primes(t);
-    printf("  hash vectors, filter keys, prime chooser: %s\n", t.failures == 0 ? "ok" : "FAILED");
+    printf("  hash vectors, filter keys, remainders, prime chooser: %s\n", t.failures == 0 ? "ok" : "FAILED");
 
     const BuildParams defaults;
 

@@ -1,10 +1,16 @@
 #pragma once
 // ipBF lookup code shared by the serial version and the CUDA kernels:
 // filter keys, 3D Bloom filter indexing, hash-table probe and the 4-round
-// longest prefix match. See docs/ipBF.md (sections 1, 2 and decisions D1-D8).
+// longest prefix match. See docs/ipBF.md (sections 1, 2 and decisions D1-D10).
 //
 // Everything here is __host__ __device__ and only reads through an IpbfView,
 // so the CPU and the GPU run the same code over the same memory layout.
+//
+// The lookup functions are templates on a set of feature flags (FEAT). Each
+// flag switches on one optimization of the roadmap, decided at compile time,
+// so every version stays in the binary and a version is exactly "the baseline
+// plus these changes". None of them changes which tests a query goes through
+// (decision D9). The serial version and the v1 kernel use IPBF_BASE.
 #include <cstdint>
 #include "io.cuh"       // NO_ROUTE
 #include "murmur3.cuh"
@@ -12,29 +18,48 @@
 constexpr int IPBF_NUM_FILTERS = 8;  // 0..3 = F1..F4 (forward), 4..7 = R1..R4 (reverse)
 constexpr int IPBF_NUM_ROUNDS  = 4;  // round r tests length 32 - 8r: /32, /24, /16, /8
 
+constexpr unsigned IPBF_BASE    = 0u;  // v0 and v1
+constexpr unsigned IPBF_LDG     = 1u;  // v2: read-only loads (__ldg) for filter words and table slots
+constexpr unsigned IPBF_SMALL   = 2u;  // v3a: F4 and R4 are read from IpbfView::small when it is set
+constexpr unsigned IPBF_FASTMOD = 4u;  // v3b: remainders by multiplication instead of division
+
 // One 3D Bloom filter: x*y*z words of 64 bits, stored x-major starting at
-// word `offset` of the buffer that holds all eight filters.
+// word `offset` of the buffer that holds all eight filters. mx, my, mz are
+// the reciprocals used by ipbf_fastmod.
 struct FilterDims {
     uint32_t x, y, z;
     uint32_t offset;
+    uint32_t mx, my, mz;
 };
 
 // Hash-table slot (decision D7). len == 0 marks an empty slot.
+// IPBF_SLOT_BYTES=16 adds padding so that a slot never straddles a 32-byte
+// memory sector (the layout variant measured in v2).
+#ifndef IPBF_SLOT_BYTES
+#define IPBF_SLOT_BYTES 12
+#endif
 struct TableSlot {
     uint32_t addr;
     uint32_t len;
     uint32_t next_hop;
+#if IPBF_SLOT_BYTES == 16
+    uint32_t pad;
+#endif
 };
+static_assert(sizeof(TableSlot) == IPBF_SLOT_BYTES, "IPBF_SLOT_BYTES must be 12 or 16");
 
 // Read-only view of a built index. Plain data, so it can be passed by value
 // to a kernel once `words` and `table` point to device memory.
 struct IpbfView {
     const uint64_t*  words;     // the eight filters, back to back
     const TableSlot* table;     // `capacity` slots
+    const uint64_t*  small;     // copy of F4 then R4 in fast memory, or nullptr (IPBF_SMALL)
     FilterDims       dims[IPBF_NUM_FILTERS];
+    uint32_t         small_base[2];  // first word of F4 and of R4 inside `small`
     uint32_t         capacity;
-    uint32_t         filter_seed;  // one seed for all eight filters (D2)
-    uint32_t         table_seed;   // different seed for the table slot
+    uint32_t         capacity_m;     // reciprocal of capacity for ipbf_fastmod
+    uint32_t         filter_seed;    // one seed for all eight filters (D2)
+    uint32_t         table_seed;     // different seed for the table slot
 };
 
 // In-lookup software counters (docs/MEASUREMENT.md section 5). They exist only
@@ -117,9 +142,49 @@ IPBF_HD inline uint64_t ipbf_filter_key(uint32_t addr, uint32_t len, int f) {
     return static_cast<uint64_t>(octets) | (static_cast<uint64_t>(len) << (8u * (4u - level)));
 }
 
-// Flat word index of hash h in a filter: B[i][j][k] with i = h % x, j = h % y, k = h % z.
+// ---------------------------------------------------------------------------
+// Remainder without division (IPBF_FASTMOD)
+// ---------------------------------------------------------------------------
+
+// High 32 bits of the 64-bit product a * b.
+IPBF_HD inline uint32_t ipbf_mulhi32(uint32_t a, uint32_t b) {
+#ifdef __CUDA_ARCH__
+    return __umulhi(a, b);
+#else
+    return static_cast<uint32_t>((static_cast<uint64_t>(a) * b) >> 32);
+#endif
+}
+
+// Reciprocal of a divisor for ipbf_fastmod: floor(2^32 / d). For d == 1 the
+// exact value does not fit in 32 bits; 2^32 - 1 works there as well.
+inline uint32_t ipbf_reciprocal(uint32_t d) {
+    return d <= 1u ? 0xFFFFFFFFu : static_cast<uint32_t>(0x100000000ull / d);
+}
+
+// a % d for any 32-bit a, with m = ipbf_reciprocal(d). The estimated quotient
+// mulhi(a, m) is the true quotient or one less, never more, so the estimated
+// remainder is in [0, 2d) and one conditional subtraction makes it exact.
+// Two multiplications instead of a division by a run-time divisor.
+IPBF_HD inline uint32_t ipbf_fastmod(uint32_t a, uint32_t d, uint32_t m) {
+    const uint32_t r = a - ipbf_mulhi32(a, m) * d;
+    return r >= d ? r - d : r;
+}
+
+// ---------------------------------------------------------------------------
+// 3D Bloom filter
+// ---------------------------------------------------------------------------
+
+// Word index of hash h inside one filter: B[i][j][k] with i = h % x, j = h % y, k = h % z.
+template <unsigned FEAT>
+IPBF_HD inline uint32_t bf3d_local_index(const FilterDims& d, uint32_t h) {
+    if (FEAT & IPBF_FASTMOD)
+        return (ipbf_fastmod(h, d.x, d.mx) * d.y + ipbf_fastmod(h, d.y, d.my)) * d.z + ipbf_fastmod(h, d.z, d.mz);
+    return ((h % d.x) * d.y + (h % d.y)) * d.z + (h % d.z);
+}
+
+// Flat word index in the buffer of all filters (baseline arithmetic; used by the build).
 IPBF_HD inline uint32_t bf3d_word_index(const FilterDims& d, uint32_t h) {
-    return d.offset + ((h % d.x) * d.y + (h % d.y)) * d.z + (h % d.z);
+    return d.offset + bf3d_local_index<IPBF_BASE>(d, h);
 }
 
 // Bit test (erratum E1: the conventional test, not the paper's eq. 2). rho = h % 64.
@@ -132,27 +197,84 @@ inline void bf3d_set(uint64_t* words, const FilterDims& d, uint32_t h) {
     words[bf3d_word_index(d, h)] |= 1ull << (h & 63u);
 }
 
-// Home slot of the key (addr, len): Murmur over the bytes o1 o2 o3 o4 len (D8).
-IPBF_HD inline uint32_t table_home(uint32_t addr, uint32_t len, uint32_t seed, uint32_t capacity) {
+// One 64-bit word of the global filter buffer. With IPBF_LDG the kernel uses
+// a read-only load, which tells the compiler the data cannot change under it.
+template <unsigned FEAT>
+IPBF_HD inline uint64_t ipbf_load_word(const uint64_t* words, uint32_t index) {
+#ifdef __CUDA_ARCH__
+    if (FEAT & IPBF_LDG) return __ldg(reinterpret_cast<const unsigned long long*>(words) + index);
+#endif
+    return words[index];
+}
+
+template <unsigned FEAT>
+IPBF_HD inline uint32_t ipbf_load_u32(const uint32_t* p) {
+#ifdef __CUDA_ARCH__
+    if (FEAT & IPBF_LDG) return __ldg(p);
+#endif
+    return *p;
+}
+
+// Does filter f say "maybe" for the entry (addr, len)? One hash, one word read.
+template <unsigned FEAT>
+IPBF_HD inline bool ipbf_filter_pass(const IpbfView& v, uint32_t addr, uint32_t len, int f) {
+    const uint32_t h = murmur3_32(ipbf_filter_key(addr, len, f), ipbf_key_bytes(f), v.filter_seed);
+    const FilterDims& d = v.dims[f];
+    const uint32_t local = bf3d_local_index<FEAT>(d, h);
+    uint64_t word;
+    if ((FEAT & IPBF_SMALL) && (f & 3) == 3 && v.small != nullptr)
+        word = v.small[v.small_base[f >> 2] + local];   // F4 or R4 from fast memory
+    else
+        word = ipbf_load_word<FEAT>(v.words, d.offset + local);
+    return ((word >> (h & 63u)) & 1u) != 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Hash table
+// ---------------------------------------------------------------------------
+
+// Hash of the key (addr, len): Murmur over the bytes o1 o2 o3 o4 len (D8).
+IPBF_HD inline uint32_t table_hash(uint32_t addr, uint32_t len, uint32_t seed) {
     const uint64_t key = static_cast<uint64_t>(ipbf_bswap32(addr)) | (static_cast<uint64_t>(len) << 32);
-    return murmur3_32(key, 5u, seed) % capacity;
+    return murmur3_32(key, 5u, seed);
+}
+
+// Home slot of the key (baseline arithmetic; used by the build).
+IPBF_HD inline uint32_t table_home(uint32_t addr, uint32_t len, uint32_t seed, uint32_t capacity) {
+    return table_hash(addr, len, seed) % capacity;
 }
 
 // Linear probing with wrap-around (D4). The table always has at least one
 // empty slot, so the walk ends. Returns true and the next hop on a match.
+template <unsigned FEAT>
 IPBF_HD inline bool table_find(const IpbfView& v, uint32_t addr, uint32_t len,
                                uint32_t* next_hop IPBF_STATS_PARAM) {
-    uint32_t p = table_home(addr, len, v.table_seed, v.capacity);
+    const uint32_t h = table_hash(addr, len, v.table_seed);
+    uint32_t p = (FEAT & IPBF_FASTMOD) ? ipbf_fastmod(h, v.capacity, v.capacity_m) : h % v.capacity;
     for (;;) {
-        const TableSlot s = v.table[p];
+        const uint32_t* slot = reinterpret_cast<const uint32_t*>(v.table + p);   // addr, len, next_hop
+        const uint32_t slot_len = ipbf_load_u32<FEAT>(slot + 1);
         IPBF_COUNT(table_probes);
-        if (s.len == 0u) return false;
-        if (s.addr == addr && s.len == len) {
-            *next_hop = s.next_hop;
+        if (slot_len == 0u) return false;
+        if (slot_len == len && ipbf_load_u32<FEAT>(slot) == addr) {
+            *next_hop = ipbf_load_u32<FEAT>(slot + 2);
             return true;
         }
         if (++p == v.capacity) p = 0u;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------
+
+// Key of round r for an address: length 32 - 8r, and the address with the
+// octets after that length zeroed.
+IPBF_HD inline uint32_t ipbf_round_len(int r) {
+    return 32u - 8u * static_cast<uint32_t>(r);
+}
+IPBF_HD inline uint32_t ipbf_round_addr(uint32_t ip, int r) {
+    return ip & (0xFFFFFFFFu << (8u * static_cast<uint32_t>(r)));
 }
 
 // Longest prefix match by prefix expansion (D1(b)): up to four rounds, from
@@ -160,17 +282,17 @@ IPBF_HD inline bool table_find(const IpbfView& v, uint32_t addr, uint32_t len,
 // reverse chain R1..R4, stopping at the first "no". Only when all eight
 // filters say "yes" is the hash table probed; a table miss there is a filter
 // false positive and the next round runs.
+template <unsigned FEAT>
 IPBF_HD inline uint32_t ipbf_lookup(const IpbfView& v, uint32_t ip IPBF_STATS_PARAM) {
     for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
-        const uint32_t len  = 32u - 8u * static_cast<uint32_t>(r);
-        const uint32_t addr = ip & (0xFFFFFFFFu << (8u * static_cast<uint32_t>(r)));
+        const uint32_t len  = ipbf_round_len(r);
+        const uint32_t addr = ipbf_round_addr(ip, r);
 
         int f = 0;
         for (; f < IPBF_NUM_FILTERS; ++f) {
             IPBF_COUNT(filters_tested[r][f]);
             IPBF_LANES(r, f);
-            const uint32_t h = murmur3_32(ipbf_filter_key(addr, len, f), ipbf_key_bytes(f), v.filter_seed);
-            if (!bf3d_test(v.words, v.dims[f], h)) break;
+            if (!ipbf_filter_pass<FEAT>(v, addr, len, f)) break;
         }
         IPBF_COUNT(exit_level[r][f]);
         if (f < IPBF_NUM_FILTERS) continue;
@@ -178,7 +300,7 @@ IPBF_HD inline uint32_t ipbf_lookup(const IpbfView& v, uint32_t ip IPBF_STATS_PA
         IPBF_COUNT(filter_passes);
         IPBF_LANES(r, IPBF_NUM_FILTERS);
         uint32_t next_hop;
-        if (table_find(v, addr, len, &next_hop IPBF_STATS_ARG)) {
+        if (table_find<FEAT>(v, addr, len, &next_hop IPBF_STATS_ARG)) {
             IPBF_COUNT(table_hits);
             IPBF_COUNT(rounds[r]);
             return next_hop;

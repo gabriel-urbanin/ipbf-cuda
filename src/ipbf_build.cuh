@@ -156,8 +156,11 @@ struct IpbfIndex {
         IpbfView v;
         v.words = words.data();
         v.table = table.data();
+        v.small = nullptr;            // only the GPU keeps a copy of F4 and R4 in fast memory
+        v.small_base[0] = v.small_base[1] = 0;
         for (int f = 0; f < IPBF_NUM_FILTERS; ++f) v.dims[f] = dims[f];
         v.capacity = static_cast<uint32_t>(table.size());
+        v.capacity_m = ipbf_reciprocal(v.capacity);
         v.filter_seed = filter_seed;
         v.table_seed = table_seed;
         return v;
@@ -221,7 +224,8 @@ inline IpbfIndex build_index(const std::vector<Entry>& entries, const BuildParam
                 fprintf(stderr, "filter %s: invalid dimensions %u x %u x %u\n", filter_name(f), p.x, p.y, p.z);
                 exit(1);
             }
-            idx.dims[f] = FilterDims{p.x, p.y, p.z, static_cast<uint32_t>(total_words)};
+            idx.dims[f] = FilterDims{p.x, p.y, p.z, static_cast<uint32_t>(total_words),
+                                     ipbf_reciprocal(p.x), ipbf_reciprocal(p.y), ipbf_reciprocal(p.z)};
             idx.info[f].words = static_cast<size_t>(words);
             total_words += words;
         }
@@ -248,7 +252,7 @@ inline IpbfIndex build_index(const std::vector<Entry>& entries, const BuildParam
         fprintf(stderr, "hash table too large (%llu slots)\n", static_cast<unsigned long long>(capacity));
         exit(1);
     }
-    idx.table.assign(static_cast<size_t>(capacity), TableSlot{0u, 0u, 0u});
+    idx.table.assign(static_cast<size_t>(capacity), TableSlot{});
     const uint32_t cap = static_cast<uint32_t>(capacity);
     for (const Entry& e : entries) {
         const uint32_t home = table_home(e.addr, e.len, params.table_seed, cap);
@@ -258,7 +262,9 @@ inline IpbfIndex build_index(const std::vector<Entry>& entries, const BuildParam
             if (++p == cap) p = 0u;
             ++probes;
         }
-        idx.table[p] = TableSlot{e.addr, e.len, e.next_hop};
+        idx.table[p].addr = e.addr;
+        idx.table[p].len = e.len;
+        idx.table[p].next_hop = e.next_hop;
         idx.probe_sum += probes;
         idx.max_probe = std::max(idx.max_probe, probes);
         if (p < home) ++idx.wrapped;

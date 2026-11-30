@@ -89,6 +89,12 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D8. Table capacity.**
 - [x] Exact: `capacity = ceil(entries / load_factor)`, slot `= hash % capacity`, linear probing with wrap-around. Not rounded to a power of two, so a load-factor sweep hits the requested values. Default load factor 0.5.
 
+**D9. Fidelity of the optimized versions.**
+- [x] Every version tests all eight filters in every round, in the paper's order (F1 to F4, then R1 to R4), with early exit, and probes the table only when all eight pass. No filter test is skipped, including the ones that the measurements show never reject (F2 to F4 in the /24, /16 and /8 rounds). Optimizations may change where data lives, how an index is computed and which thread runs a query, but not which tests a query goes through. The software counters make this checkable: an optimized kernel must produce exactly the counters of the serial version.
+
+**D10. Parameter setting for version comparisons.**
+- [x] All versions are compared at 16 bits per item and load factor 0.5, the setting v1 was measured at, so that every speedup comes from the code change alone. Experiment E3 showed that smaller filters are faster on this GPU (2 bits per item: 18 to 25% faster kernel with 0.4 to 3% false positives); that is reported as a separate tuning result, not folded into the versions.
+
 ### 4.1 Implementation notes (v0)
 
 Choices made inside the freedom that D2 and D3 leave. They are fixed in `src/ipbf.cuh` and `src/ipbf_build.cuh`.

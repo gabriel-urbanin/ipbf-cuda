@@ -1,79 +1,144 @@
 #pragma once
-// GPU path (v1, naive): the filters and the table live in global memory, one
-// thread looks up one query, and the kernel calls the same ipbf_lookup as the
-// serial version. Nothing here is tuned; later versions start from this.
+// GPU path. One thread looks up one query and calls the same ipbf_lookup as
+// the serial version; the kernel versions differ only in the optimizations
+// switched on (feature flags of ipbf.cuh) and in where the small data lives.
 //
-// Release build: lookup_kernel, the timed kernel.
-// Instrumented build (-DIPBF_STATS): lookup_kernel_stats, the same lookup with
-// the software counters of docs/MEASUREMENT.md section 5. Never timed.
+//   v1          naive: everything in global memory
+//   v2          + read-only loads (__ldg)
+//   v3a         + parameters, F4 and R4 in constant memory
+//   v3a-shared  + parameters in constant memory, F4 and R4 copied to shared memory (E8 alternative)
+//   v3b         + remainders by multiplication
+//
+// Every version tests the same filters in the same order (decision D9).
+// The instrumented build (-DIPBF_STATS) compiles the same kernels with the
+// software counters of docs/MEASUREMENT.md section 5; it is never timed.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include "cuda_utils.cuh"
 #include "ipbf.cuh"
 #include "ipbf_build.cuh"
 
-#ifndef IPBF_STATS
+// ---------------------------------------------------------------------------
+// Device-side data
+// ---------------------------------------------------------------------------
 
-// One thread per query. `view` is passed by value; its pointers are device
-// pointers. Threads past the end of the batch (last block) do nothing.
-__global__ void lookup_kernel(const uint32_t* __restrict__ ips, int n,
-                              uint32_t* __restrict__ out, IpbfView view) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = ipbf_lookup(view, ips[i]);
+// Where the lookup parameters and the two tiny filters (F4, R4) live.
+enum { PLACE_ARGS = 0, PLACE_CONST = 1, PLACE_SHARED = 2 };
+
+constexpr int IPBF_SMALL_CAPACITY = 2048;        // 64-bit words reserved in constant memory (16 KiB)
+constexpr uint32_t IPBF_NO_SMALL = 0xFFFFFFFFu;  // small_base[0] when F4 + R4 do not fit
+
+__constant__ IpbfView c_view;                    // parameters with device pointers
+__constant__ uint64_t c_small[IPBF_SMALL_CAPACITY];   // F4 words, then R4 words
+
+// The view a kernel works with, according to the placement.
+//  - PLACE_ARGS:   the by-value kernel argument, nothing in fast memory;
+//  - PLACE_CONST:  parameters and F4/R4 from constant memory;
+//  - PLACE_SHARED: parameters from constant memory, F4/R4 from `shared_small`,
+//    which the caller has filled (see IPBF_KERNEL_SMALL_TO_SHARED).
+template <int PLACE>
+__device__ inline IpbfView kernel_view(const IpbfView& arg, const uint64_t* shared_small) {
+    if (PLACE == PLACE_ARGS) return arg;
+    IpbfView v = c_view;
+    const bool fits = v.small_base[0] != IPBF_NO_SMALL;
+    v.small = !fits ? nullptr : (PLACE == PLACE_CONST ? c_small : shared_small);
+    return v;
 }
 
-// Theoretical occupancy of lookup_kernel for a block size: how many blocks fit
-// on one multiprocessor at once, and which fraction of its thread slots that fills.
-struct Occupancy {
-    int blocks_per_sm = 0;
-    int max_threads_per_sm = 0;
-    double fraction = 0.0;
+// Counter plumbing of the instrumented build: one LookupStats per block in
+// shared memory, zeroed at the start and added to the global totals at the end.
+// Threads past the end of the batch must still reach both barriers.
+#ifdef IPBF_STATS
+constexpr int IPBF_STATS_WORDS = static_cast<int>(sizeof(LookupStats) / sizeof(uint64_t));
+#define IPBF_KERNEL_STATS_PARAM , uint64_t* totals
+#define IPBF_KERNEL_STATS_ARG   , totals
+#define IPBF_KERNEL_STATS_BEGIN                                                                   \
+    __shared__ LookupStats block_stats;                                                           \
+    LookupStats* st = &block_stats;                                                               \
+    for (int w_ = threadIdx.x; w_ < IPBF_STATS_WORDS; w_ += blockDim.x)                           \
+        reinterpret_cast<uint64_t*>(st)[w_] = 0;                                                  \
+    __syncthreads();
+#define IPBF_KERNEL_STATS_END                                                                     \
+    __syncthreads();                                                                              \
+    for (int w_ = threadIdx.x; w_ < IPBF_STATS_WORDS; w_ += blockDim.x)                           \
+        if (reinterpret_cast<uint64_t*>(st)[w_] != 0)                                             \
+            ipbf_stat_add(&totals[w_], reinterpret_cast<uint64_t*>(st)[w_]);
+#else
+#define IPBF_KERNEL_STATS_PARAM
+#define IPBF_KERNEL_STATS_ARG
+#define IPBF_KERNEL_STATS_BEGIN
+#define IPBF_KERNEL_STATS_END
+#endif
+
+// ---------------------------------------------------------------------------
+// Kernel: one thread per query
+// ---------------------------------------------------------------------------
+
+// `arg` is passed by value; its pointers are device pointers. Threads past the
+// end of the batch (last block) do no lookup.
+template <unsigned FEAT, int PLACE>
+__global__ void lookup_kernel(const uint32_t* __restrict__ ips, int n, uint32_t* __restrict__ out,
+                              IpbfView arg IPBF_KERNEL_STATS_PARAM) {
+    extern __shared__ uint64_t dyn_shared[];   // sized at launch; used by PLACE_SHARED only
+    if (PLACE == PLACE_SHARED && c_view.small_base[0] != IPBF_NO_SMALL) {
+        // Each block copies F4 and R4 from global memory into its shared memory.
+        const uint32_t f4 = c_view.small_base[1];   // number of F4 words
+        const uint32_t total = f4 + c_view.dims[7].x * c_view.dims[7].y * c_view.dims[7].z;
+        for (uint32_t w = threadIdx.x; w < total; w += blockDim.x)
+            dyn_shared[w] = w < f4 ? c_view.words[c_view.dims[3].offset + w]
+                                   : c_view.words[c_view.dims[7].offset + (w - f4)];
+        __syncthreads();
+    }
+    const IpbfView v = kernel_view<PLACE>(arg, dyn_shared);
+    IPBF_KERNEL_STATS_BEGIN
+
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = ipbf_lookup<FEAT>(v, ips[i] IPBF_STATS_ARG);
+
+    IPBF_KERNEL_STATS_END
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+enum GpuKernel { K_V1, K_V2, K_V3A, K_V3A_SHARED, K_V3B };
+
+struct GpuVersion {
+    const char* label;      // --gpu value and CSV version
+    GpuKernel   kernel;
+    int         threads;    // default threads per block
+    const char* summary;
 };
 
-inline Occupancy kernel_occupancy(int threads_per_block) {
-    Occupancy o;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o.blocks_per_sm, lookup_kernel, threads_per_block, 0));
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-    o.max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
-    o.fraction = static_cast<double>(o.blocks_per_sm) * threads_per_block / o.max_threads_per_sm;
-    return o;
+inline const GpuVersion* gpu_versions(int* count) {
+    static const GpuVersion versions[] = {
+        {"v1", K_V1, 256, "naive: everything in global memory"},
+        {"v2", K_V2, 256, "v1 + read-only loads (__ldg)"},
+        {"v3a", K_V3A, 256, "v2 + parameters, F4 and R4 in constant memory"},
+        {"v3a-shared", K_V3A_SHARED, 256, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
+        {"v3b", K_V3B, 256, "v3a + remainders by multiplication"},
+    };
+    *count = static_cast<int>(sizeof versions / sizeof versions[0]);
+    return versions;
 }
 
-#else  // IPBF_STATS
-
-constexpr int IPBF_STATS_WORDS = static_cast<int>(sizeof(LookupStats) / sizeof(uint64_t));
-
-// Same lookup, with counters. All threads of a block count into one
-// LookupStats in shared memory (atomically, see ipbf_stat_add); when the block
-// is done, each counter is added once to the global totals. Threads past the
-// end of the batch skip the lookup but must still reach both barriers.
-__global__ void lookup_kernel_stats(const uint32_t* __restrict__ ips, int n, uint32_t* __restrict__ out,
-                                    IpbfView view, uint64_t* totals) {
-    __shared__ LookupStats block_stats;
-    uint64_t* words = reinterpret_cast<uint64_t*>(&block_stats);
-    for (int w = threadIdx.x; w < IPBF_STATS_WORDS; w += blockDim.x) words[w] = 0;
-    __syncthreads();
-
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = ipbf_lookup(view, ips[i], &block_stats);
-    __syncthreads();
-
-    for (int w = threadIdx.x; w < IPBF_STATS_WORDS; w += blockDim.x)
-        if (words[w] != 0) ipbf_stat_add(&totals[w], words[w]);
+inline const GpuVersion* find_gpu_version(const std::string& label) {
+    int count = 0;
+    const GpuVersion* v = gpu_versions(&count);
+    for (int i = 0; i < count; ++i)
+        if (label == v[i].label) return &v[i];
+    return nullptr;
 }
-
-#endif  // IPBF_STATS
 
 // Copy of a built index in device memory. Uploaded once; read-only afterwards.
 struct DeviceIndex {
     uint64_t*  d_words = nullptr;
     TableSlot* d_table = nullptr;
-    IpbfView   view;     // same dims, capacity and seeds as the host view, device pointers
+    IpbfView   view;              // same dims, capacity and seeds as the host view, device pointers
+    size_t     small_bytes = 0;   // size of F4 + R4, or 0 when they do not fit in fast memory
 
     explicit DeviceIndex(const IpbfIndex& index) : view(index.view()) {
         const size_t words_bytes = index.filter_bytes();
@@ -84,6 +149,20 @@ struct DeviceIndex {
         CUDA_CHECK(cudaMemcpy(d_table, index.table.data(), table_bytes, cudaMemcpyHostToDevice));
         view.words = d_words;
         view.table = d_table;
+
+        // F4 then R4 for the fast-memory placements, and the parameters themselves.
+        const size_t f4 = index.info[3].words, r4 = index.info[7].words;
+        if (f4 + r4 <= static_cast<size_t>(IPBF_SMALL_CAPACITY)) {
+            view.small_base[0] = 0;
+            view.small_base[1] = static_cast<uint32_t>(f4);
+            small_bytes = (f4 + r4) * sizeof(uint64_t);
+            CUDA_CHECK(cudaMemcpyToSymbol(c_small, index.words.data() + index.dims[3].offset, f4 * sizeof(uint64_t), 0));
+            CUDA_CHECK(cudaMemcpyToSymbol(c_small, index.words.data() + index.dims[7].offset, r4 * sizeof(uint64_t),
+                                          f4 * sizeof(uint64_t)));
+        } else {
+            view.small_base[0] = view.small_base[1] = IPBF_NO_SMALL;
+        }
+        CUDA_CHECK(cudaMemcpyToSymbol(c_view, &view, sizeof view));
     }
     ~DeviceIndex() {
         cudaFree(d_words);
@@ -92,6 +171,55 @@ struct DeviceIndex {
     DeviceIndex(const DeviceIndex&) = delete;
     DeviceIndex& operator=(const DeviceIndex&) = delete;
 };
+
+// Launches (or, with `occupancy` set, only queries the occupancy of) the
+// kernel of a version. Template arguments must be constants, hence the switch.
+inline void gpu_kernel_dispatch(GpuKernel kernel, const DeviceIndex& index, int threads, int* occupancy,
+                                cudaStream_t stream, const uint32_t* d_ips, int n,
+                                uint32_t* d_out IPBF_KERNEL_STATS_PARAM) {
+    const int blocks = (n + threads - 1) / threads;
+#define IPBF_DISPATCH(FEAT, PLACE, SHARED_BYTES)                                                                   \
+    if (occupancy) {                                                                                               \
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(occupancy, lookup_kernel<FEAT, PLACE>, threads,   \
+                                                                 static_cast<size_t>(SHARED_BYTES)));              \
+    } else {                                                                                                       \
+        lookup_kernel<FEAT, PLACE><<<blocks, threads, static_cast<size_t>(SHARED_BYTES), stream>>>(                \
+            d_ips, n, d_out, index.view IPBF_KERNEL_STATS_ARG);                                                    \
+    }
+    switch (kernel) {
+        case K_V1:         IPBF_DISPATCH(IPBF_BASE, PLACE_ARGS, 0) break;
+        case K_V2:         IPBF_DISPATCH(IPBF_LDG, PLACE_ARGS, 0) break;
+        case K_V3A:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_CONST, 0) break;
+        case K_V3A_SHARED: IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_SHARED, index.small_bytes) break;
+        case K_V3B:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD, PLACE_CONST, 0) break;
+    }
+#undef IPBF_DISPATCH
+}
+
+// Theoretical occupancy of a version's kernel for a block size: how many
+// blocks fit on one multiprocessor at once, and which fraction of its thread
+// slots that fills.
+struct Occupancy {
+    int blocks_per_sm = 0;
+    int max_threads_per_sm = 0;
+    double fraction = 0.0;
+};
+
+inline Occupancy kernel_occupancy(GpuKernel kernel, const DeviceIndex& index, int threads) {
+    Occupancy o;
+#ifdef IPBF_STATS
+    gpu_kernel_dispatch(kernel, index, threads, &o.blocks_per_sm, 0, nullptr, 0, nullptr, nullptr);
+#else
+    gpu_kernel_dispatch(kernel, index, threads, &o.blocks_per_sm, 0, nullptr, 0, nullptr);
+#endif
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    o.max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
+    o.fraction = static_cast<double>(o.blocks_per_sm) * threads / o.max_threads_per_sm;
+    return o;
+}
 
 // Times of one batch, in milliseconds (cudaEvent).
 struct GpuTimes {
@@ -103,9 +231,11 @@ struct GpuRun {
     uint32_t* d_ips = nullptr;
     uint32_t* d_out = nullptr;
     int n;
+    GpuKernel kernel;
     int threads_per_block;
 
-    GpuRun(size_t batch, int threads) : n(static_cast<int>(batch)), threads_per_block(threads) {
+    GpuRun(size_t batch, GpuKernel k, int threads)
+        : n(static_cast<int>(batch)), kernel(k), threads_per_block(threads) {
         CUDA_CHECK(cudaMalloc(&d_ips, batch * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&d_out, batch * sizeof(uint32_t)));
     }
@@ -121,7 +251,6 @@ struct GpuRun {
     // timed on its own, and `total` covers the three together.
     GpuTimes run(const DeviceIndex& index, const uint32_t* ips, uint32_t* out) {
         const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
-        const int blocks = (n + threads_per_block - 1) / threads_per_block;
         GpuTimes t;
         GpuTimer whole, phase;
 
@@ -131,7 +260,7 @@ struct GpuRun {
         t.h2d = phase.stop();
 
         phase.start();
-        lookup_kernel<<<blocks, threads_per_block>>>(d_ips, n, d_out, index.view);
+        gpu_kernel_dispatch(kernel, index, threads_per_block, nullptr, 0, d_ips, n, d_out);
         CUDA_CHECK(cudaGetLastError());
         t.kernel = phase.stop();
         CUDA_CHECK(cudaGetLastError());
@@ -143,16 +272,15 @@ struct GpuRun {
         return t;
     }
 #else
-    // Instrumented run: same batch through lookup_kernel_stats. Returns the
+    // Instrumented run: same batch through the counting kernel. Returns the
     // counters summed over all blocks. Not timed.
     LookupStats run_stats(const DeviceIndex& index, const uint32_t* ips, uint32_t* out) {
         const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
-        const int blocks = (n + threads_per_block - 1) / threads_per_block;
         uint64_t* d_totals = nullptr;
         CUDA_CHECK(cudaMalloc(&d_totals, sizeof(LookupStats)));
         CUDA_CHECK(cudaMemset(d_totals, 0, sizeof(LookupStats)));
         CUDA_CHECK(cudaMemcpy(d_ips, ips, bytes, cudaMemcpyHostToDevice));
-        lookup_kernel_stats<<<blocks, threads_per_block>>>(d_ips, n, d_out, index.view, d_totals);
+        gpu_kernel_dispatch(kernel, index, threads_per_block, nullptr, 0, d_ips, n, d_out, d_totals);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(out, d_out, bytes, cudaMemcpyDeviceToHost));
