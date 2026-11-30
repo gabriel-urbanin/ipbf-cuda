@@ -888,9 +888,37 @@ E daí saem duas vazões: a **do kernel** (consultas ÷ tempo de kernel), que mo
 
 Para rodar: `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --gpu`
 
+Saída real, carga `synthetic`, 10 milhões de consultas:
+
 ```text
-(a preencher: saída real da v1)
+Validation: serial ipBF vs ground truth: 10000000 / 10000000 identical (100.0000%) | no route: 0 (0.00%)
+Validation: GPU v1 vs ground truth: 10000000 / 10000000 identical (100.0000%) | 256 threads per block
+GPU v1 over 30 runs after 3 warm-up(s), median ms (IQR):
+  H2D 11.496 (2.660) | kernel 86.168 (0.545) | D2H 16.834 (2.293) | total 114.674 (2.390)
+Throughput: kernel 116.052 Mlookups/s | end to end 87.204 Mlookups/s
 ```
+
+Como ler:
+
+- **As duas validações passaram.** A segunda linha é a da GPU: 100% idêntico ao gabarito.
+- **O kernel leva 86 ms** para 10 milhões de consultas. A versão serial levou 7.201 ms na mesma sessão.
+- **As cópias não são desprezíveis:** H2D e D2H somam 28 ms, um quarto do tempo total.
+- **O kernel é muito estável** (IQR de 0,5 ms em 86), ao contrário da CPU. As cópias variam mais.
+
+Resumo da sessão de medição (serial, trie e v1 medidos um depois do outro, 30 repetições cada):
+
+| Carga | Serial | Trie | v1, ponta a ponta | v1, só kernel | Ganho sobre a serial | Ganho sobre a trie |
+|---|---|---|---|---|---|---|
+| synthetic | 7.201 ms | 5.257 ms | 114,7 ms | 86,2 ms | 63 vezes | 46 vezes |
+| random | 4.654 ms | 1.411 ms | 99,9 ms | 73,5 ms | 47 vezes | 14 vezes |
+
+Os ganhos são de ponta a ponta, com as cópias incluídas. Três observações:
+
+- **A GPU supera também a trie**, que era a dúvida deixada pela seção 10.1.
+- **O ganho depende da carga**, e parte disso vem da CPU, não da GPU: nessa sessão a versão serial rodou a carga `random` no "patamar rápido" da máquina (4,65 s, bem estável) e a `synthetic` no lento.
+- **A carga `random` foi a mais rápida no kernel**, e não a mais lenta, como a seção 12.4 fazia esperar por causa da divergência. Uma explicação possível é que ela faz menos leituras por consulta (8,5 palavras de filtro e 0,86 probe, contra 9,1 e 1,49). Quanto a divergência custa de verdade só o experimento E4 vai dizer.
+
+Uma conferência independente: o `nvprof`, rodando no Windows, mediu o mesmo kernel em 77,3 ms, e os eventos CUDA, na mesma execução, em 77,4 ms. As duas formas de medir concordam.
 
 ### 12.9 E se o kernel acessar memória errada?
 

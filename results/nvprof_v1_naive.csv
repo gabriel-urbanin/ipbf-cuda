@@ -1,0 +1,10 @@
+==4804== NVPROF is profiling process 4804, command: bin\ip_lookup.exe data\prefixes.txt data\queries.bin --gpu --reps 10 --warmup 1
+==4804== Profiling application: bin\ip_lookup.exe data\prefixes.txt data\queries.bin --gpu --reps 10 --warmup 1
+==4804== Warning: 20 API trace records have same start and end timestamps.
+This can happen because of short execution duration of CUDA APIs and low timer resolution on the underlying operating system.
+==4804== Profiling result:
+"Type","Time(%)","Time","Calls","Avg","Min","Max","Name"
+,%,ms,,ms,ms,ms,
+"GPU activities",75.952526,927.870992,12,77.322582,77.206637,77.457195,"lookup_kernel(unsigned int const *, int, unsigned int*, IpbfView)"
+"GPU activities",12.594507,153.860289,14,10.990020,5.662806,30.844588,"[CUDA memcpy HtoD]"
+"GPU activities",11.452967,139.914713,12,11.659559,8.930571,15.424950,"[CUDA memcpy DtoH]"
