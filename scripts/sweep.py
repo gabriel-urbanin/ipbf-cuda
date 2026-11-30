@@ -113,6 +113,9 @@ def points_versions(workloads):
             for v in GPU_VERSIONS:
                 out.append(point("versions", w, v, name, RELEASE, ["--gpu", v], facts=(k == 1)))
             out.append(point("versions", w, "v2+s16", name, SLOT16, ["--gpu", "v2"], facts=(k == 1)))
+            # Final combination, with its 12-byte twin measured right next to it.
+            out.append(point("versions", w, "v5a", f"pair{k}", RELEASE, ["--gpu", "v5a"]))
+            out.append(point("versions", w, "v5a+s16", f"pair{k}", SLOT16, ["--gpu", "v5a"], facts=(k == 1)))
             if k == 1:
                 # CPU references of the same session: full batch for the speedups,
                 # and the two slot layouts on a smaller batch.

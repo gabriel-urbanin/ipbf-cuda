@@ -422,3 +422,15 @@
 {"key": "e1/random/batch=10000000/v5a", "commit": "5b5ac93", "seconds": 13.9, "num_entries": 4645551, "time": "2026-11-30T02:25:44"}
 {"key": "e1/random/batch=10000000/serial", "commit": "5b5ac93", "seconds": 169.8, "num_entries": 4645551, "time": "2026-11-30T02:28:34"}
 {"key": "e1/random/batch=10000000/trie", "commit": "5b5ac93", "seconds": 59.3, "num_entries": 4645551, "time": "2026-11-30T02:29:33"}
+{"key": "versions/synthetic/pair1/v5a", "commit": "5b5ac93", "seconds": 16.7, "num_entries": 4645551, "time": "2026-11-30T02:30:33"}
+{"key": "versions/synthetic/pair1/v5a+s16", "commit": "5b5ac93", "seconds": 16.6, "num_entries": 4645551, "time": "2026-11-30T02:30:49"}
+{"key": "versions/random/pair1/v5a", "commit": "5b5ac93", "seconds": 14.2, "num_entries": 4645551, "time": "2026-11-30T02:31:03"}
+{"key": "versions/random/pair1/v5a+s16", "commit": "5b5ac93", "seconds": 14.0, "num_entries": 4645551, "time": "2026-11-30T02:31:17"}
+{"key": "versions/synthetic/pair2/v5a", "commit": "5b5ac93", "seconds": 16.2, "num_entries": 4645551, "time": "2026-11-30T02:31:34"}
+{"key": "versions/synthetic/pair2/v5a+s16", "commit": "5b5ac93", "seconds": 16.8, "num_entries": 4645551, "time": "2026-11-30T02:31:50"}
+{"key": "versions/random/pair2/v5a", "commit": "5b5ac93", "seconds": 14.0, "num_entries": 4645551, "time": "2026-11-30T02:32:04"}
+{"key": "versions/random/pair2/v5a+s16", "commit": "5b5ac93", "seconds": 13.9, "num_entries": 4645551, "time": "2026-11-30T02:32:18"}
+{"key": "versions/synthetic/pair3/v5a", "commit": "5b5ac93", "seconds": 16.2, "num_entries": 4645551, "time": "2026-11-30T02:32:34"}
+{"key": "versions/synthetic/pair3/v5a+s16", "commit": "5b5ac93", "seconds": 16.3, "num_entries": 4645551, "time": "2026-11-30T02:32:51"}
+{"key": "versions/random/pair3/v5a", "commit": "5b5ac93", "seconds": 13.9, "num_entries": 4645551, "time": "2026-11-30T02:33:05"}
+{"key": "versions/random/pair3/v5a+s16", "commit": "5b5ac93", "seconds": 14.0, "num_entries": 4645551, "time": "2026-11-30T02:33:19"}
