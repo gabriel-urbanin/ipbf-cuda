@@ -705,6 +705,15 @@ A taxa de falsos positivos do conjunto dos oito filtros é muito baixa, mas **n�
 
 O IQR é alto (10% a 15% da mediana) mesmo com a máquina ociosa. Olhando as 30 execuções em ordem, o tempo alterna entre dois patamares (cerca de 5,65 s e 6,8 s na synthetic) em ciclos de uns 50 segundos. A causa mais provável é o controle de energia e temperatura do notebook, que muda a frequência do processador; isso ainda não foi testado. Uma medição anterior, no mesmo dia, deu mediana de 4,8 s na synthetic. Por isso o *speedup* de cada versão em GPU deve ser calculado contra uma base serial medida **na mesma sessão**.
 
+**E a trie do gabarito, é rápida?** Medida com o mesmo protocolo (`--time-truth`), na mesma sessão que o ipBF:
+
+| Carga | Trie | ipBF serial |
+|---|---|---|
+| synthetic | 5.034 ms (1,99 Mlookups/s) | 7.065 ms (1,42 Mlookups/s) |
+| random | 2.607 ms (3,84 Mlookups/s) | 6.756 ms (1,48 Mlookups/s) |
+
+Na CPU a trie ganha: 1,4 vez na synthetic e 2,6 vezes na random. Ou seja, o ipBF serial é a base de comparação para a versão em GPU do mesmo algoritmo, mas não é o jeito mais rápido de fazer LPM numa CPU. A pergunta interessante passa a ser se o ipBF na GPU supera também a trie.
+
 ---
 
 ## 11. Mapa do código
