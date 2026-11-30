@@ -9,15 +9,21 @@
 //   v3a-shared  + parameters in constant memory, F4 and R4 copied to shared memory (E8 alternative)
 //   v3b         + remainders by multiplication
 //   v3c         + compaction of the surviving queries inside each block (lookup_kernel_compact)
-//   v4          v3c at the block size chosen by the E5 sweep
+//   v4          v3b at the block size chosen by the E5 sweep (256: block size made no difference)
+//   v5a         v4 + pinned host buffers
+//   v5b         v5a + the batch split into chunks and pipelined over several streams
+//
+// v3c is kept for measurement but is not part of the later versions: it was slower.
 //
 // Every version tests the same filters in the same order (decision D9).
 // The instrumented build (-DIPBF_STATS) compiles the same kernels with the
 // software counters of docs/MEASUREMENT.md section 5; it is never timed.
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "cuda_utils.cuh"
 #include "ipbf.cuh"
 #include "ipbf_build.cuh"
@@ -212,17 +218,22 @@ struct GpuVersion {
     const char* label;      // --gpu value and CSV version
     GpuKernel   kernel;
     int         threads;    // default threads per block
+    bool        pinned;     // host buffers allocated with cudaHostAlloc
+    bool        pipeline;   // chunks over several streams with asynchronous copies
     const char* summary;
 };
 
 inline const GpuVersion* gpu_versions(int* count) {
     static const GpuVersion versions[] = {
-        {"v1", K_V1, 256, "naive: everything in global memory"},
-        {"v2", K_V2, 256, "v1 + read-only loads (__ldg)"},
-        {"v3a", K_V3A, 256, "v2 + parameters, F4 and R4 in constant memory"},
-        {"v3a-shared", K_V3A_SHARED, 256, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
-        {"v3b", K_V3B, 256, "v3a + remainders by multiplication"},
-        {"v3c", K_V3C, 256, "v3b + compaction of surviving queries inside each block"},
+        {"v1", K_V1, 256, false, false, "naive: everything in global memory"},
+        {"v2", K_V2, 256, false, false, "v1 + read-only loads (__ldg)"},
+        {"v3a", K_V3A, 256, false, false, "v2 + parameters, F4 and R4 in constant memory"},
+        {"v3a-shared", K_V3A_SHARED, 256, false, false, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
+        {"v3b", K_V3B, 256, false, false, "v3a + remainders by multiplication"},
+        {"v3c", K_V3C, 256, false, false, "v3b + compaction of surviving queries inside each block (slower; not kept)"},
+        {"v4", K_V3B, 256, false, false, "v3b at the chosen block size (256, as before: block size made no difference)"},
+        {"v5a", K_V3B, 256, true, false, "v4 + pinned host buffers"},
+        {"v5b", K_V3B, 256, true, true, "v5a + chunks pipelined over several streams"},
     };
     *count = static_cast<int>(sizeof versions / sizeof versions[0]);
     return versions;
@@ -336,9 +347,23 @@ inline Occupancy kernel_occupancy(GpuKernel kernel, const DeviceIndex& index, in
     return o;
 }
 
-// Times of one batch, in milliseconds (cudaEvent).
+// Page-locked ("pinned") host memory. The driver can copy from and to it
+// directly, without first staging the data in a buffer of its own, and only
+// pinned memory allows asynchronous copies.
+struct PinnedBuffer {
+    uint32_t* data = nullptr;
+    explicit PinnedBuffer(size_t count) {
+        CUDA_CHECK(cudaHostAlloc(&data, count * sizeof(uint32_t), cudaHostAllocDefault));
+    }
+    ~PinnedBuffer() { cudaFreeHost(data); }
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+};
+
+// Times of one batch, in milliseconds. In a pipelined run the three phases
+// overlap, so only `total` is meaningful and the others stay negative.
 struct GpuTimes {
-    float h2d = 0, kernel = 0, d2h = 0, total = 0;
+    float h2d = -1, kernel = -1, d2h = -1, total = 0;
 };
 
 // Device buffers for one batch of queries and its results, reused across runs.
@@ -348,6 +373,7 @@ struct GpuRun {
     int n;
     GpuKernel kernel;
     int threads_per_block;
+    std::vector<cudaStream_t> streams_;   // created on the first pipelined run
 
     GpuRun(size_t batch, GpuKernel k, int threads)
         : n(static_cast<int>(batch)), kernel(k), threads_per_block(threads) {
@@ -355,6 +381,7 @@ struct GpuRun {
         CUDA_CHECK(cudaMalloc(&d_out, batch * sizeof(uint32_t)));
     }
     ~GpuRun() {
+        for (cudaStream_t s : streams_) cudaStreamDestroy(s);
         cudaFree(d_ips);
         cudaFree(d_out);
     }
@@ -362,6 +389,34 @@ struct GpuRun {
     GpuRun& operator=(const GpuRun&) = delete;
 
 #ifndef IPBF_STATS
+    // v5b. The batch is cut into chunks and each chunk goes through its own
+    // H2D copy, kernel and D2H copy on one of `num_streams` streams. Work on
+    // different streams can overlap, so the copies of one chunk run while the
+    // kernel of another is busy. `ips` and `out` must be pinned memory.
+    // The time is wall-clock, from the first call until everything is done.
+    GpuTimes run_pipeline(const DeviceIndex& index, const uint32_t* ips, uint32_t* out, int chunk, int num_streams) {
+        if (streams_.empty() || static_cast<int>(streams_.size()) != num_streams) {
+            for (cudaStream_t s : streams_) cudaStreamDestroy(s);
+            streams_.assign(num_streams, nullptr);
+            for (cudaStream_t& s : streams_) CUDA_CHECK(cudaStreamCreate(&s));
+        }
+        GpuTimes t;
+        const auto t0 = std::chrono::steady_clock::now();
+        int k = 0;
+        for (int first = 0; first < n; first += chunk, ++k) {
+            const int count = n - first < chunk ? n - first : chunk;
+            const size_t bytes = static_cast<size_t>(count) * sizeof(uint32_t);
+            const cudaStream_t s = streams_[k % num_streams];
+            CUDA_CHECK(cudaMemcpyAsync(d_ips + first, ips + first, bytes, cudaMemcpyHostToDevice, s));
+            gpu_kernel_dispatch(kernel, index, threads_per_block, nullptr, s, d_ips + first, count, d_out + first);
+            CUDA_CHECK(cudaMemcpyAsync(out + first, d_out + first, bytes, cudaMemcpyDeviceToHost, s));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        t.total = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return t;
+    }
+
     // H2D copy of the queries, kernel, D2H copy of the results. Each phase is
     // timed on its own, and `total` covers the three together.
     GpuTimes run(const DeviceIndex& index, const uint32_t* ips, uint32_t* out) {

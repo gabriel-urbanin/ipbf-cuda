@@ -9,6 +9,7 @@
     python3 scripts/sweep.py versions      # every GPU version back to back, and the 16-byte-slot layout
     python3 scripts/sweep.py e3v           # every GPU version at every table size
     python3 scripts/sweep.py e5v           # block size on the v3 kernels
+    python3 scripts/sweep.py e6p           # pipeline tuning for v5b (chunk size x streams)
     python3 scripts/sweep.py all --dry-run # list every point and whether it is done
 
 The sweep is resumable: every finished point is logged in
@@ -43,7 +44,7 @@ THREADS_PER_BLOCK = [64, 128, 256, 512, 1024]
 BATCHES = [10_000, 30_000, 100_000, 300_000, 1_000_000, 3_000_000, 10_000_000]
 BITS_PER_ITEM = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64]
 PREFIX_SAMPLES = [1, 4, 16, 64, 256, 1024]
-GPU_VERSIONS = ["v1", "v2", "v3a", "v3a-shared", "v3b", "v3c"]   # measured back to back by the `versions` sweep
+GPU_VERSIONS = ["v1", "v2", "v3a", "v3a-shared", "v3b", "v3c", "v5a", "v5b"]   # v4 is v3b at 256 threads   # measured back to back by the `versions` sweep
 SERIAL_BATCH_IN_SIZE_SWEEPS = 1_000_000   # serial runs of E3/E3b use fewer queries (time budget)
 
 
@@ -69,6 +70,7 @@ def points_e1(workloads):
         for b in BATCHES:   # the three versions of one batch size run back to back
             lim = ["--limit", str(b)]
             out.append(point("e1", w, "v1", f"batch={b}", RELEASE, lim + ["--gpu"]))
+            out.append(point("e1", w, "v5a", f"batch={b}", RELEASE, lim + ["--gpu", "v5a"]))
             out.append(point("e1", w, "serial", f"batch={b}", RELEASE, lim))
             out.append(point("e1", w, "trie", f"batch={b}", RELEASE, lim + ["--time-truth"]))
     return out
@@ -112,9 +114,25 @@ def points_versions(workloads):
                 out.append(point("versions", w, v, name, RELEASE, ["--gpu", v], facts=(k == 1)))
             out.append(point("versions", w, "v2+s16", name, SLOT16, ["--gpu", "v2"], facts=(k == 1)))
             if k == 1:
+                # CPU references of the same session: full batch for the speedups,
+                # and the two slot layouts on a smaller batch.
+                out.append(point("versions", w, "serial", "full", RELEASE, []))
+                out.append(point("versions", w, "trie", "full", RELEASE, ["--time-truth"]))
                 lim = ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]
                 out.append(point("versions", w, "serial", name, RELEASE, lim))
                 out.append(point("versions", w, "serial+s16", name, SLOT16, lim))
+    return out
+
+
+def points_e6p(workloads):
+    """Pipeline tuning for v5b: chunk size x number of streams."""
+    out = []
+    for w in workloads:
+        out.append(point("e6p", w, "v5a", "reference", RELEASE, ["--gpu", "v5a"]))
+        for c in (250_000, 1_000_000, 2_500_000, 5_000_000):
+            for s in (1, 2, 4):
+                out.append(point("e6p", w, "v5b", f"chunk={c}/streams={s}", RELEASE,
+                                 ["--gpu", "v5b", "--chunk", str(c), "--streams", str(s)]))
     return out
 
 
@@ -135,11 +153,13 @@ def points_e5v(workloads):
 
 
 def points_e4(workloads):
-    return [point("e4", w, "counters", "default", STATS, ["--gpu"], timed=False, facts=True) for w in workloads]
+    # v1 and, for the effect of compaction on divergence, v3c.
+    return [point("e4", w, "counters" if v == "v1" else f"counters-{v}", "default", STATS, ["--gpu", v], timed=False, facts=True)
+            for w in workloads for v in ("v1", "v3c")]
 
 
 SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b,
-          "versions": points_versions, "e3v": points_e3v, "e5v": points_e5v}
+          "versions": points_versions, "e3v": points_e3v, "e5v": points_e5v, "e6p": points_e6p}
 
 
 def sh(cmd):

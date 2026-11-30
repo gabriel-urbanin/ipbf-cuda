@@ -101,6 +101,11 @@ static void print_stats(const LookupStats& st, size_t lookups, const char* who) 
 // Command line
 // ---------------------------------------------------------------------------
 
+// Pipeline setting of v5b, chosen from the tuning sweep (results/e6p.csv):
+// large chunks, because every extra chunk adds launch and copy overhead.
+constexpr int DEFAULT_CHUNK = 2500000;
+constexpr int DEFAULT_STREAMS = 2;
+
 struct Options {
     const char* prefixes = nullptr;
     const char* queries = nullptr;
@@ -120,6 +125,8 @@ struct Options {
     bool gpu = false;             // time a CUDA kernel instead of the serial ipBF
     std::string gpu_version = "v1";
     int threads_per_block = 0;    // 0 = the version's default
+    int chunk = DEFAULT_CHUNK;    // queries per chunk in the pipelined version (v5b)
+    int streams = DEFAULT_STREAMS;  // streams used by the pipelined version (v5b)
 };
 
 static void usage(const char* prog) {
@@ -143,8 +150,9 @@ static void usage(const char* prog) {
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
             "  --gpu [VERSION]     time a CUDA kernel instead of the serial ipBF: v1 (default), v2, v3a,\n"
-            "                      v3a-shared, v3b, v3c. The CSV version column gets the same label.\n"
-            "  --threads-per-block N   threads per block for --gpu (default: the version's own, at most 1024)\n",
+            "                      v3a-shared, v3b, v3c, v4, v5a, v5b. The CSV version column gets the same label.\n"
+            "  --threads-per-block N   threads per block for --gpu (default: the version's own, at most 1024)\n"
+            "  --chunk N, --streams N  chunk size and stream count of the pipelined version v5b (2500000, 2)\n",
             prog, prog);
 }
 
@@ -179,6 +187,8 @@ static Options parse_args(int argc, char** argv) {
             if (i + 1 < argc && find_gpu_version(argv[i + 1])) o.gpu_version = argv[++i];
         }
         else if (a == "--threads-per-block") o.threads_per_block = atoi(value());
+        else if (a == "--chunk") o.chunk = atoi(value());
+        else if (a == "--streams") o.streams = atoi(value());
         else if (a == "--bits-per-item") o.build.bits_per_item = atof(value());
         else if (a == "--load-factor") o.build.load_factor = atof(value());
         else if (a == "--seed") o.build.filter_seed = static_cast<uint32_t>(strtoul(value(), nullptr, 0));
@@ -207,6 +217,7 @@ static Options parse_args(int argc, char** argv) {
     if (o.threads_per_block < 0 || o.threads_per_block > 1024) { fprintf(stderr, "--threads-per-block must be 1..1024\n"); exit(1); }
     if (o.threads_per_block == 0) o.threads_per_block = find_gpu_version(o.gpu_version)->threads;
     if (o.prefix_sample < 1) { fprintf(stderr, "--prefix-sample must be >= 1\n"); exit(1); }
+    if (o.chunk < 1 || o.streams < 1 || o.streams > 64) { fprintf(stderr, "--chunk must be >= 1 and --streams 1..64\n"); exit(1); }
     if (o.gpu && o.time_truth) { fprintf(stderr, "--gpu and --time-truth are exclusive\n"); exit(1); }
     return o;
 }
@@ -337,14 +348,37 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
         fw.write("occupancy_fraction", -1, -1, occ.fraction);
     }
 
-    gpu.run(device, queries.data(), out.data());
+    // v5a and v5b copy from and to pinned host memory; earlier versions use the
+    // ordinary (pageable) vectors. Filling the pinned buffer is not timed, just
+    // as loading the query file is not.
+    PinnedBuffer pinned_in(version->pinned ? n : 1), pinned_out(version->pinned ? n : 1);
+    const uint32_t* src = queries.data();
+    uint32_t* dst = out.data();
+    if (version->pinned) {
+        std::memcpy(pinned_in.data, queries.data(), n * sizeof(uint32_t));
+        std::memset(pinned_out.data, 0, n * sizeof(uint32_t));
+        src = pinned_in.data;
+        dst = pinned_out.data;
+    }
+    // A chunk-size/stream-count setting other than the default is part of the label.
+    std::string run_label = label;
+    if (version->pipeline) {
+        printf("Pipeline: chunks of %d queries over %d stream(s)\n", opt.chunk, opt.streams);
+        if (opt.chunk != DEFAULT_CHUNK || opt.streams != DEFAULT_STREAMS)
+            run_label += "/c" + std::to_string(opt.chunk) + "/s" + std::to_string(opt.streams);
+    }
+    auto run_once = [&]() {
+        return version->pipeline ? gpu.run_pipeline(device, src, dst, opt.chunk, opt.streams) : gpu.run(device, src, dst);
+    };
+
+    run_once();
     size_t mismatches = 0;
     for (size_t q = 0; q < n; ++q) {
-        if (out[q] == truth[q]) continue;
+        if (dst[q] == truth[q]) continue;
         if (++mismatches <= 10) {
             const uint32_t ip = queries[q];
             fprintf(stderr, "  mismatch at query %zu: %u.%u.%u.%u -> GPU %u, ground truth %u\n", q, ip >> 24,
-                    (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, out[q], truth[q]);
+                    (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, dst[q], truth[q]);
         }
     }
     printf("Validation: GPU %s vs ground truth: %zu / %zu identical (%.4f%%) | %d threads per block\n", label.c_str(),
@@ -355,11 +389,11 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
         return 1;
     }
 
-    for (int i = 0; i < opt.warmup; ++i) gpu.run(device, queries.data(), out.data());
+    for (int i = 0; i < opt.warmup; ++i) run_once();
     std::vector<GpuTimes> times;
     std::vector<double> h2d, kernel, d2h, total;
     for (int i = 0; i < opt.reps; ++i) {
-        const GpuTimes t = gpu.run(device, queries.data(), out.data());
+        const GpuTimes t = run_once();
         times.push_back(t);
         h2d.push_back(t.h2d);
         kernel.push_back(t.kernel);
@@ -367,21 +401,26 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
         total.push_back(t.total);
     }
     const TimingSummary sh = summarize(h2d), sk = summarize(kernel), sd = summarize(d2h), st = summarize(total);
-    printf("GPU %s over %d runs after %d warm-up(s), median ms (IQR):\n", label.c_str(), opt.reps, opt.warmup);
-    printf("  H2D %.3f (%.3f) | kernel %.3f (%.3f) | D2H %.3f (%.3f) | total %.3f (%.3f)\n", sh.median, sh.iqr(),
-           sk.median, sk.iqr(), sd.median, sd.iqr(), st.median, st.iqr());
-    printf("Throughput: kernel %.3f Mlookups/s | end to end %.3f Mlookups/s\n",
-           static_cast<double>(n) / (sk.median * 1e3), static_cast<double>(n) / (st.median * 1e3));
+    printf("GPU %s over %d runs after %d warm-up(s), median ms (IQR):\n", run_label.c_str(), opt.reps, opt.warmup);
+    if (version->pipeline) {
+        printf("  total %.3f (%.3f)   [H2D, kernel and D2H overlap and are not timed separately]\n", st.median, st.iqr());
+        printf("Throughput: end to end %.3f Mlookups/s\n", static_cast<double>(n) / (st.median * 1e3));
+    } else {
+        printf("  H2D %.3f (%.3f) | kernel %.3f (%.3f) | D2H %.3f (%.3f) | total %.3f (%.3f)\n", sh.median, sh.iqr(),
+               sk.median, sk.iqr(), sd.median, sd.iqr(), st.median, st.iqr());
+        printf("Throughput: kernel %.3f Mlookups/s | end to end %.3f Mlookups/s\n",
+               static_cast<double>(n) / (sk.median * 1e3), static_cast<double>(n) / (st.median * 1e3));
+    }
 
     if (!opt.csv.empty()) {
         CsvWriter csv(opt.csv);
-        row.version = label;
+        row.version = run_label;
         row.threads_per_block = opt.threads_per_block;
         for (size_t r = 0; r < times.size(); ++r) {
             row.rep = static_cast<int>(r);
-            row.h2d_ms = times[r].h2d;
-            row.kernel_ms = times[r].kernel;
-            row.d2h_ms = times[r].d2h;
+            row.h2d_ms = times[r].h2d < 0 ? CsvRow::NA : times[r].h2d;
+            row.kernel_ms = times[r].kernel < 0 ? CsvRow::NA : times[r].kernel;
+            row.d2h_ms = times[r].d2h < 0 ? CsvRow::NA : times[r].d2h;
             row.total_ms = times[r].total;
             row.mlookups_s = static_cast<double>(n) / (times[r].total * 1e3);   // end to end
             csv.write(row);
