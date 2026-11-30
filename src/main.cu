@@ -65,6 +65,14 @@ static void serial_lookup(const IpbfView& view, const std::vector<uint32_t>& ips
     for (size_t q = 0; q < n; ++q) out[q] = ipbf_lookup(view, ips[q] IPBF_STATS_ARG);
 }
 
+#ifndef IPBF_STATS   // only the timed build uses it
+// Same loop shape as serial_lookup, over the ground-truth trie (--time-truth).
+static void trie_lookup_all(const LpmTrie& trie, const std::vector<uint32_t>& ips, std::vector<uint32_t>& out) {
+    const size_t n = ips.size();
+    for (size_t q = 0; q < n; ++q) out[q] = trie.lookup(ips[q]);
+}
+#endif
+
 #ifdef IPBF_STATS
 static void print_stats(const LookupStats& st, size_t lookups) {
     static const char* const round_name[IPBF_NUM_ROUNDS] = {"/32", "/24", "/16", "/8"};
@@ -129,6 +137,7 @@ struct Options {
     std::string csv;
     size_t check_truth = 0;       // brute-force check of the trie on N queries
     bool unique_ids = false;
+    bool time_truth = false;      // time the ground-truth trie instead of the serial ipBF
     bool selftest = false;
     bool gpu_stub = false;
 };
@@ -150,6 +159,7 @@ static void usage(const char* prog) {
             "  --csv PATH          append one row per timed repetition to PATH\n"
             "  --check-truth N     check the ground truth by brute force on N queries\n"
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
+            "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
             "  --gpu-stub          also run the placeholder CUDA kernel\n",
             prog, prog);
 }
@@ -179,6 +189,7 @@ static Options parse_args(int argc, char** argv) {
         };
         if (a == "--selftest") o.selftest = true;
         else if (a == "--unique-ids") o.unique_ids = true;
+        else if (a == "--time-truth") o.time_truth = true;
         else if (a == "--gpu-stub") o.gpu_stub = true;
         else if (a == "--bits-per-item") o.build.bits_per_item = atof(value());
         else if (a == "--load-factor") o.build.load_factor = atof(value());
@@ -242,8 +253,8 @@ int main(int argc, char** argv) {
 
     // 3. Ground truth from the ORIGINAL prefixes.
     std::vector<uint32_t> truth(queries.size());
+    const LpmTrie trie = build_trie(prefixes);
     {
-        const LpmTrie trie = build_trie(prefixes);
         for (size_t q = 0; q < queries.size(); ++q) truth[q] = trie.lookup(queries[q]);
         printf("Ground truth: binary trie with %zu nodes\n", trie.nodes.size());
 
@@ -309,9 +320,20 @@ int main(int argc, char** argv) {
     }
 #else
     // 5b. Release build: warm-ups, then timed repetitions (median and IQR).
-    const std::vector<double> ms = time_repetitions([&] { serial_lookup(view, queries, out); }, opt.warmup, opt.reps);
+    // --time-truth measures the exact trie with the same protocol, as a CPU
+    // reference point for the serial ipBF. It writes into `out` as well.
+    if (opt.time_truth) {
+        row.version = "trie";       // filter and table parameters do not apply to the trie
+        row.bits_per_item = CsvRow::NA;
+        row.load_factor = CsvRow::NA;
+        row.filter_bytes = 0;
+    }
+    const std::vector<double> ms = opt.time_truth
+        ? time_repetitions([&] { trie_lookup_all(trie, queries, out); }, opt.warmup, opt.reps)
+        : time_repetitions([&] { serial_lookup(view, queries, out); }, opt.warmup, opt.reps);
     const TimingSummary ts = summarize(ms);
-    printf("Serial ipBF: median %.3f ms (IQR %.3f, min %.3f, max %.3f) over %d runs after %d warm-up(s)\n",
+    printf("%s: median", opt.time_truth ? "Ground-truth trie" : "Serial ipBF");
+    printf(" %.3f ms (IQR %.3f, min %.3f, max %.3f) over %d runs after %d warm-up(s)\n",
            ts.median, ts.iqr(), ts.min, ts.max, opt.reps, opt.warmup);
     printf("Throughput: %.3f Mlookups/s\n", static_cast<double>(queries.size()) / (ts.median * 1e3));
     if (!opt.csv.empty()) {

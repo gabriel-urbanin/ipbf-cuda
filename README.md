@@ -101,6 +101,7 @@ make stats      # instrumented build with software counters (docs/MEASUREMENT.md
 | `--csv PATH` | append one row per timed repetition (schema in `docs/MEASUREMENT.md`) | off |
 | `--check-truth N` | check the ground truth by brute force on N queries | off |
 | `--unique-ids` | use the prefix index as next hop, so "identical" means "same prefix matched" | off |
+| `--time-truth` | time the ground-truth trie instead of the serial ipBF (CSV version `trie`) | off |
 | `--selftest` | run the built-in tests and exit | |
 
 Commit before recording results: the CSV's `git_commit` column gets a `-dirty` suffix when tracked files have uncommitted changes.
