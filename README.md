@@ -81,13 +81,14 @@ make            # bin/ip_lookup  (-arch sm_61, -O3, -lineinfo)
 make selftest   # built-in correctness tests, needs no data files
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries_random.bin --workload random
-make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin"   # compute-sanitizer
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic --gpu   # v1 kernel
+make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin --gpu --limit 200000 --reps 1 --warmup 0"   # compute-sanitizer
 make check      # re-runs the environment test
 make stats      # instrumented build with software counters (docs/MEASUREMENT.md); never time it
 ./bin/ip_lookup_stats data/processed/prefixes.txt data/processed/queries.bin --workload synthetic
 ```
 
-**Current state: v0.** `bin/ip_lookup` runs the serial (CPU) ipBF: it expands the prefixes, builds the eight filters and the hash table, checks every result against an exact LPM ground truth (it exits with an error on any mismatch), and then times the lookup loop with 3 warm-ups and 30 repetitions (median and IQR). The CUDA kernel is still a stub and only runs with `--gpu-stub`. New to the algorithm? Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) (in Portuguese).
+**Current state: v1.** `bin/ip_lookup` expands the prefixes, builds the eight filters and the hash table on the CPU, and checks the serial result against an exact LPM ground truth. It then times one version with 3 warm-ups and 30 repetitions (median and IQR): the serial ipBF by default, the naive CUDA kernel with `--gpu`, or the ground-truth trie with `--time-truth`. The GPU result is validated against the ground truth before it is timed, and the program exits with an error on any mismatch. New to the algorithm or to CUDA? Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) (in Portuguese).
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -101,6 +102,8 @@ make stats      # instrumented build with software counters (docs/MEASUREMENT.md
 | `--csv PATH` | append one row per timed repetition (schema in `docs/MEASUREMENT.md`) | off |
 | `--check-truth N` | check the ground truth by brute force on N queries | off |
 | `--unique-ids` | use the prefix index as next hop, so "identical" means "same prefix matched" | off |
+| `--gpu` | time the CUDA kernel (v1) instead of the serial ipBF: H2D, kernel, D2H and total (CSV version `v1`) | off |
+| `--threads-per-block N` | threads per block for `--gpu` | 256 |
 | `--time-truth` | time the ground-truth trie instead of the serial ipBF (CSV version `trie`) | off |
 | `--selftest` | run the built-in tests and exit | |
 
@@ -164,7 +167,8 @@ setup_wsl_cuda.sh        full WSL setup
 requirements.txt         Python packages for the data and plotting scripts
 Makefile                 sm_61 build (release, selftest, debug, memcheck, stats)
 src/check_gpu.cu         environment test (properties + bandwidth)
-src/main.cu              command line, serial ipBF run, validation and timing; CUDA kernel stub
+src/main.cu              command line, validation and timing of the serial, GPU and trie versions
+src/gpu.cuh              v1: lookup kernel, device copy of the index, H2D/kernel/D2H timing
 src/murmur3.cuh          MurmurHash3_x86_32 (host + device)
 src/ipbf.cuh             filter keys, 3D indexing, table probe, 4-round lookup (host + device)
 src/ipbf_build.cuh       prefix expansion, filter sizing, filter and table build (host)

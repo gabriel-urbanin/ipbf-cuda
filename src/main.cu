@@ -1,8 +1,11 @@
 // Entry point: IPv4 lookup with ipBF (3D Bloom Filter).
 //
-// v0: serial CPU implementation, validated against an exact LPM ground truth
-// and timed with the protocol of docs/MEASUREMENT.md. The CUDA kernel is still
-// a stub (v1); it only runs with --gpu-stub.
+// Builds the filters and the hash table on the CPU, validates the serial
+// lookup against an exact LPM ground truth, and then times one version with
+// the protocol of docs/MEASUREMENT.md:
+//   (default)      v0, serial ipBF on the CPU
+//   --gpu          v1, naive CUDA kernel (src/gpu.cuh)
+//   --time-truth   the ground-truth trie, as a CPU reference point
 //
 // Usage: ./bin/ip_lookup <prefixes.txt> <queries.bin> [options]
 //        ./bin/ip_lookup --selftest
@@ -18,42 +21,8 @@
 #include "ipbf_build.cuh"
 #include "lpm_ref.cuh"
 #include "bench.cuh"
+#include "gpu.cuh"
 #include "selftest.cuh"
-
-// ---------------------------------------------------------------------------
-// GPU (v1 starting point)
-// ---------------------------------------------------------------------------
-
-// TODO(v1): take an IpbfView with device pointers and call ipbf_lookup.
-__global__ void lookup_kernel(const uint32_t* __restrict__ ips, int n,
-                              uint32_t* __restrict__ out /*, filters... */) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = NO_ROUTE;
-}
-
-static void run_gpu_stub(const std::vector<uint32_t>& queries) {
-    const int n = static_cast<int>(queries.size());
-    uint32_t* d_ips;
-    uint32_t* d_out;
-    CUDA_CHECK(cudaMalloc(&d_ips, n * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_out, n * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemcpy(d_ips, queries.data(), n * sizeof(uint32_t), cudaMemcpyHostToDevice));
-
-    const int threads = 256, blocks = (n + threads - 1) / threads;
-    lookup_kernel<<<blocks, threads>>>(d_ips, n, d_out);  // warm-up
-    CUDA_CHECK(cudaGetLastError());
-
-    GpuTimer t;
-    t.start();
-    lookup_kernel<<<blocks, threads>>>(d_ips, n, d_out);
-    float ms = t.stop();
-    CUDA_CHECK(cudaGetLastError());
-
-    printf("GPU stub kernel (writes NO_ROUTE, not a lookup): %.3f ms\n", ms);
-    cudaFree(d_ips);
-    cudaFree(d_out);
-}
 
 // ---------------------------------------------------------------------------
 // Serial ipBF (v0)
@@ -139,7 +108,8 @@ struct Options {
     bool unique_ids = false;
     bool time_truth = false;      // time the ground-truth trie instead of the serial ipBF
     bool selftest = false;
-    bool gpu_stub = false;
+    bool gpu = false;             // time the CUDA kernel (v1) instead of the serial ipBF
+    int threads_per_block = 256;
 };
 
 static void usage(const char* prog) {
@@ -160,7 +130,8 @@ static void usage(const char* prog) {
             "  --check-truth N     check the ground truth by brute force on N queries\n"
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
-            "  --gpu-stub          also run the placeholder CUDA kernel\n",
+            "  --gpu               time the CUDA kernel (v1) instead of the serial ipBF (CSV version: v1)\n"
+            "  --threads-per-block N   threads per block for --gpu (default 256, at most 1024)\n",
             prog, prog);
 }
 
@@ -190,7 +161,8 @@ static Options parse_args(int argc, char** argv) {
         if (a == "--selftest") o.selftest = true;
         else if (a == "--unique-ids") o.unique_ids = true;
         else if (a == "--time-truth") o.time_truth = true;
-        else if (a == "--gpu-stub") o.gpu_stub = true;
+        else if (a == "--gpu") o.gpu = true;
+        else if (a == "--threads-per-block") o.threads_per_block = atoi(value());
         else if (a == "--bits-per-item") o.build.bits_per_item = atof(value());
         else if (a == "--load-factor") o.build.load_factor = atof(value());
         else if (a == "--seed") o.build.filter_seed = static_cast<uint32_t>(strtoul(value(), nullptr, 0));
@@ -214,8 +186,75 @@ static Options parse_args(int argc, char** argv) {
     }
     if (!o.selftest && positional < 2) { usage(argv[0]); exit(1); }
     if (o.reps < 1 || o.warmup < 0) { fprintf(stderr, "--reps must be >= 1 and --warmup >= 0\n"); exit(1); }
+    if (o.threads_per_block < 1 || o.threads_per_block > 1024) { fprintf(stderr, "--threads-per-block must be 1..1024\n"); exit(1); }
+    if (o.gpu && o.time_truth) { fprintf(stderr, "--gpu and --time-truth are exclusive\n"); exit(1); }
     return o;
 }
+
+#ifndef IPBF_STATS
+// v1: uploads the index once, validates the kernel output against the ground
+// truth and only then times H2D, kernel and D2H over the whole batch.
+static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<uint32_t>& queries,
+                  const std::vector<uint32_t>& truth, CsvRow row) {
+    const size_t n = queries.size();
+    if (n > 0x7FFFFFFFull) { fprintf(stderr, "batch too large for one kernel launch\n"); return 1; }
+    const DeviceIndex device(index);
+    GpuRun gpu(n, opt.threads_per_block);
+    std::vector<uint32_t> out(n, 0u);
+
+    gpu.run(device, queries.data(), out.data());
+    size_t mismatches = 0;
+    for (size_t q = 0; q < n; ++q) {
+        if (out[q] == truth[q]) continue;
+        if (++mismatches <= 10) {
+            const uint32_t ip = queries[q];
+            fprintf(stderr, "  mismatch at query %zu: %u.%u.%u.%u -> GPU %u, ground truth %u\n", q, ip >> 24,
+                    (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, out[q], truth[q]);
+        }
+    }
+    printf("Validation: GPU v1 vs ground truth: %zu / %zu identical (%.4f%%) | %d threads per block\n",
+           n - mismatches, n, 100.0 * static_cast<double>(n - mismatches) / static_cast<double>(n),
+           opt.threads_per_block);
+    if (mismatches) {
+        fprintf(stderr, "VALIDATION FAILED: %zu mismatch(es); nothing is measured\n", mismatches);
+        return 1;
+    }
+
+    for (int i = 0; i < opt.warmup; ++i) gpu.run(device, queries.data(), out.data());
+    std::vector<GpuTimes> times;
+    std::vector<double> h2d, kernel, d2h, total;
+    for (int i = 0; i < opt.reps; ++i) {
+        const GpuTimes t = gpu.run(device, queries.data(), out.data());
+        times.push_back(t);
+        h2d.push_back(t.h2d);
+        kernel.push_back(t.kernel);
+        d2h.push_back(t.d2h);
+        total.push_back(t.total);
+    }
+    const TimingSummary sh = summarize(h2d), sk = summarize(kernel), sd = summarize(d2h), st = summarize(total);
+    printf("GPU v1 over %d runs after %d warm-up(s), median ms (IQR):\n", opt.reps, opt.warmup);
+    printf("  H2D %.3f (%.3f) | kernel %.3f (%.3f) | D2H %.3f (%.3f) | total %.3f (%.3f)\n", sh.median, sh.iqr(),
+           sk.median, sk.iqr(), sd.median, sd.iqr(), st.median, st.iqr());
+    printf("Throughput: kernel %.3f Mlookups/s | end to end %.3f Mlookups/s\n",
+           static_cast<double>(n) / (sk.median * 1e3), static_cast<double>(n) / (st.median * 1e3));
+
+    if (!opt.csv.empty()) {
+        CsvWriter csv(opt.csv);
+        row.version = "v1";
+        row.threads_per_block = opt.threads_per_block;
+        for (size_t r = 0; r < times.size(); ++r) {
+            row.rep = static_cast<int>(r);
+            row.h2d_ms = times[r].h2d;
+            row.kernel_ms = times[r].kernel;
+            row.d2h_ms = times[r].d2h;
+            row.total_ms = times[r].total;
+            row.mlookups_s = static_cast<double>(n) / (times[r].total * 1e3);   // end to end
+            csv.write(row);
+        }
+    }
+    return 0;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 
@@ -312,6 +351,7 @@ int main(int argc, char** argv) {
     // 5a. Instrumented build: counters only, never timings.
     print_stats(stats, queries.size());
     printf("Stats build: timings are not measured (use `make` for timing).\n");
+    if (opt.gpu) printf("--gpu ignored: the stats build has no GPU counters yet (experiment E4).\n");
     if (!opt.csv.empty()) {
         const uint64_t false_pos = stats.filter_passes - stats.table_hits;
         row.fp_rate = stats.filter_passes ? static_cast<double>(false_pos) / static_cast<double>(stats.filter_passes) : 0.0;
@@ -320,6 +360,8 @@ int main(int argc, char** argv) {
     }
 #else
     // 5b. Release build: warm-ups, then timed repetitions (median and IQR).
+    if (opt.gpu) return run_v1(opt, index, queries, truth, row);
+
     // --time-truth measures the exact trie with the same protocol, as a CPU
     // reference point for the serial ipBF. It writes into `out` as well.
     if (opt.time_truth) {
@@ -347,6 +389,5 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    if (opt.gpu_stub) run_gpu_stub(queries);
     return 0;
 }

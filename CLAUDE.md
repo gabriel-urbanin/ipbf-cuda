@@ -8,7 +8,7 @@ Algorithm (ipBF paper, errata and decisions): @docs/ipBF.md. Avoid using the PDF
 
 ## Project state and decisions
 
-- **v0 is done** (serial CPU ipBF). `bin/ip_lookup` expands the prefixes, builds the eight filters and the hash table, validates every result against the ground-truth trie and times the serial loop. On the 2026-11-01 RIB it matches the ground truth on 100% of 10M queries for both workloads. The CUDA side is still the stub `lookup_kernel` in `src/main.cu` (writes `NO_ROUTE`, runs only with `--gpu-stub`); v1 starts there. The roadmap is v0 to v5 in section 6 of the proposal. Update this bullet as versions land.
+- **v0 and v1 are done.** v0 is the serial CPU ipBF; v1 is the naive CUDA kernel in `src/gpu.cuh` (everything in global memory, one thread per query, 256 threads per block, pageable host buffers, default stream), selected with `--gpu`. Both match the ground truth on 100% of 10M queries for both workloads on the 2026-11-01 RIB. The ground-truth trie can be timed with `--time-truth`; on the CPU it is faster than the serial ipBF, so GPU results are compared with both. The stats build has no GPU counters yet (experiment E4). Next is v2. The roadmap is v0 to v5 in section 6 of the proposal. Update this bullet as versions land.
 - Decisions D1 to D8 in section 4 of `docs/ipBF.md` are all closed by the project author: implement them as written and do not reopen them. Under D1 the ticked option, (b), is the chosen one, and the unticked (a) and (c) are the rejected alternatives. If a new design gap comes up that those decisions do not cover, ask instead of choosing silently, then record the answer in that section.
 - Concrete values that the decisions leave free (bits per item `c`, the primes x, y, z, the table load factor) are experiment parameters. Keep them configurable so the sweeps in `docs/MEASUREMENT.md` can vary them.
 
@@ -17,7 +17,7 @@ Algorithm (ipBF paper, errata and decisions): @docs/ipBF.md. Avoid using the PDF
 - `make` → builds `bin/ip_lookup` (release, `-O3 -lineinfo`)
 - `make check` → environment test (GPU, CC 6.1, bandwidth)
 - `make debug` → builds `bin/ip_lookup_dbg` (`-O0 -g -G`)
-- `make memcheck ARGS="<prefixes> <queries>"` → runs the debug build under `compute-sanitizer`
+- `make memcheck ARGS="<prefixes> <queries> --gpu --limit 200000 --reps 1 --warmup 0"` → runs the debug build under `compute-sanitizer` (without `--gpu` no kernel runs; keep the batch small, it is slow)
 - `make stats` → builds `bin/ip_lookup_stats` with `-DIPBF_STATS` (software counters inside the lookup; never timed)
 - `make selftest` → `./bin/ip_lookup --selftest`: hash vectors, prime chooser and hand-written tables compared three ways (ipBF, trie, brute force). Needs no data files, takes a second.
 - `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic` → build, validate against the ground truth (exit code 1 on any mismatch), then time 30 repetitions. Options are listed in README section 4; for a quick check add `--limit 1000000 --reps 3`.

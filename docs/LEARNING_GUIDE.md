@@ -6,7 +6,7 @@ Este guia explica, sem pressa, tudo o que você precisa saber para entender a ve
 
 Os termos técnicos ficam em inglês (*hash*, *next hop*, *prefix*, *false positive*), porque é assim que aparecem no código e nos outros documentos. A especificação formal continua em [ipBF.md](ipBF.md). Este guia é a versão "conversada" dela.
 
-**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 12 falam de validação, medição e do que vem depois. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
+**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
 
 ---
 
@@ -738,16 +738,163 @@ Dois detalhes da estrutura:
 
 ---
 
-## 12. O que muda na GPU (prévia da v1)
+## 12. A versão em GPU (v1)
 
-Só para você saber onde isto vai dar. Nada desta seção é necessário para entender a v0.
+Até aqui tudo rodou na CPU, uma consulta de cada vez. Esta seção explica o que é preciso saber para entender a **v1**: a mesma consulta, rodando na placa de vídeo. A boa notícia é que o algoritmo não muda em nada. O que muda é *quem* executa e *onde* os dados moram.
 
-- **Serial** significa uma consulta de cada vez, num único núcleo da CPU: um laço `for` sobre os 10 milhões de IPs. É a base de comparação.
-- **Na GPU**, cada consulta vira uma *thread*. Como as consultas são independentes (ninguém escreve nos filtros nem na tabela durante a busca), milhares rodam ao mesmo tempo.
-- **`__host__ __device__`** é a marca que diz ao compilador CUDA: "compile esta função para a CPU *e* para a GPU". É assim que garantimos que as duas versões executam exatamente o mesmo hash, o mesmo índice e a mesma busca na tabela.
-- **Os filtros e a tabela são construídos na CPU** e copiados uma única vez para a memória da GPU. A GPU só lê.
-- **O gargalo esperado é a memória, não a conta.** Cada teste de filtro lê uma palavra de 8 bytes num lugar imprevisível de um vetor de vários megabytes. A cache L2 da GTX 1050 Ti tem só 1 MiB, então quase toda leitura vai buscar o dado na memória principal da placa.
-- **A parada antecipada tem um custo na GPU.** As threads rodam em grupos de 32, os *warps*, que executam a mesma instrução juntos. Se metade do grupo já parou e a outra metade continua, as que pararam ficam esperando. Isso se chama divergência, e é um dos efeitos que o projeto vai medir.
+### 12.1 CPU e GPU: poucos especialistas ou uma multidão
+
+Uma **CPU** é como uma equipe de 6 engenheiros muito bons: cada um resolve qualquer problema depressa, mas são só 6. Uma **GPU** é como um ginásio com milhares de estagiários: cada um é mais lento e só sabe seguir uma lista de instruções simples, mas todos trabalham ao mesmo tempo.
+
+A GPU ganha quando o trabalho pode ser dividido em **muitas tarefas iguais e independentes**. O nosso caso é exatamente esse:
+
+- cada consulta de IP não depende de nenhuma outra;
+- durante as consultas ninguém escreve nos filtros nem na tabela, só lê. Não há risco de duas tarefas atrapalharem uma à outra.
+
+Então a ideia da v1 cabe em uma frase: **uma thread da GPU para cada IP consultado**.
+
+### 12.2 Host e device: duas casas, duas memórias
+
+No vocabulário do CUDA, a CPU com sua memória RAM é o ***host***, e a GPU com sua memória própria (a VRAM, 4 GiB aqui) é o ***device***.
+
+O ponto que mais confunde no começo: **as duas memórias são separadas**. Um vetor que está na RAM não existe para a GPU. É como ter dois escritórios em cidades diferentes: para o outro escritório trabalhar num documento, alguém precisa mandar uma cópia pelo correio.
+
+```text
+        HOST (CPU + RAM)                         DEVICE (GPU + VRAM)
+
+  filtros e tabela  ───── cópia, uma vez só ─────►  filtros e tabela
+  IPs a consultar   ───── H2D (host to device) ──►  IPs
+                                                      │  kernel: milhões de
+                                                      ▼  threads consultam
+  resultados        ◄──── D2H (device to host) ───  resultados
+```
+
+- Os filtros e a tabela são construídos na CPU (seções 4 a 7) e copiados **uma única vez**.
+- Para cada lote de consultas há três etapas: mandar os IPs (**H2D**), rodar o **kernel**, trazer os resultados (**D2H**).
+- As cópias custam tempo. Por isso medimos as três etapas separadamente: um kernel rapidíssimo adianta pouco se a cópia for o gargalo.
+
+No código, a memória da GPU é reservada com `cudaMalloc` e as cópias são feitas com `cudaMemcpy`. Um ponteiro devolvido por `cudaMalloc` é um **ponteiro de device**: a CPU não pode ler o que está lá, só a GPU.
+
+### 12.3 Kernel, thread, bloco e grid
+
+Um ***kernel*** é uma função que roda na GPU. Ela é marcada com `__global__`, e a diferença para uma função normal é que **milhares de cópias dela rodam ao mesmo tempo**, uma por thread. Todas executam o mesmo código; o que muda de uma para outra é só um número: *quem sou eu?*
+
+As threads são organizadas em dois níveis:
+
+- um **bloco** é um grupo de threads (na v1, 256);
+- o **grid** é o conjunto de todos os blocos.
+
+A chamada tem uma sintaxe própria, com os dois números entre `<<< >>>`:
+
+```c
+lookup_kernel<<<blocos, threads_por_bloco>>>(ips, n, out, view);
+```
+
+Dentro do kernel, cada thread descobre qual é a sua consulta com uma conta:
+
+```c
+int i = blockIdx.x * blockDim.x + threadIdx.x;   // meu número global
+if (i >= n) return;                              // não há consulta para mim
+out[i] = ipbf_lookup(view, ips[i]);              // a MESMA função da versão serial
+```
+
+**Exemplo na mão:** 10 consultas, blocos de 4 threads. Precisamos de `ceil(10 / 4) = 3` blocos, ou seja, 12 threads.
+
+```text
+bloco 0            bloco 1            bloco 2
+thread 0 1 2 3     thread 0 1 2 3     thread 0 1 2 3
+i =    0 1 2 3     i =    4 5 6 7     i =    8 9 10 11
+                                              │ │  └──┴── i >= 10: saem sem fazer nada
+                                              └─┴── últimas consultas
+```
+
+A thread 1 do bloco 2 calcula `i = 2 · 4 + 1 = 9` e atende a consulta 9. As duas últimas threads calculam 10 e 11, veem que não existe consulta com esse número e saem. Aquele `if (i >= n) return;` não é enfeite: sem ele, essas threads leriam e escreveriam fora dos vetores.
+
+Repare na terceira linha do kernel. É a função `ipbf_lookup` da seção 6.5, a mesma que a CPU usa. Isso é possível porque ela foi marcada com `__host__ __device__`, que diz ao compilador: "compile esta função para a CPU *e* para a GPU". A v1 não reescreve o algoritmo, só muda quem o chama.
+
+O kernel recebe um `IpbfView`: uma estrutura pequena com dois ponteiros (filtros e tabela), as dimensões dos oito filtros, a capacidade da tabela e as sementes. Na CPU os ponteiros apontam para a RAM. Na GPU, a mesma estrutura é preenchida com ponteiros de device.
+
+### 12.4 Warps e divergência
+
+Há um terceiro nível, que o programador não escolhe mas que importa muito para o desempenho. Dentro de um bloco, a GPU executa as threads em grupos de **32**, chamados ***warps***. As 32 threads de um warp andam juntas: **executam a mesma instrução no mesmo instante**.
+
+Pense numa turma de 32 alunos fazendo ginástica com um único instrutor: todos fazem o mesmo movimento ao mesmo tempo. Agora o instrutor diz "quem tem cabelo curto faz polichinelo, quem tem cabelo comprido faz agachamento". Ele não consegue comandar os dois grupos de uma vez. Primeiro comanda os polichinelos, enquanto os outros ficam parados, depois os agachamentos, enquanto os primeiros esperam. O tempo total é a soma dos dois.
+
+Isso é a **divergência**: quando threads do mesmo warp tomam caminhos diferentes num `if`, o warp executa um caminho de cada vez, e as threads que não estão naquele caminho ficam ociosas.
+
+O ipBF é cheio de saídas antecipadas, e as tabelas da seção 10.1 mostram onde cada consulta para:
+
+- uma consulta que acha a rota na rodada /24 testa 1 filtro na /32 e mais 8 na /24;
+- outra, no mesmo warp, pode parar em F1 quatro vezes seguidas e terminar sem rota;
+- uma terceira pode descer até a rodada /8.
+
+O warp só termina quando a **mais demorada** das suas 32 threads termina. As outras ficam esperando.
+
+É por isso que esperamos mais divergência na carga `random` do que na `synthetic`. Na `synthetic`, 98,6% das consultas fazem o mesmo caminho (termina em /24), então as 32 threads de um warp quase sempre andam juntas. Na `random`, as consultas se espalham por /24, /16, /8 e "sem rota". Medir esse efeito é o experimento E4.
+
+### 12.5 Os tipos de memória da GPU
+
+Na CPU você raramente pensa em onde um dado mora. Na GPU isso é uma decisão de projeto.
+
+| Memória | Tamanho aqui | Velocidade | Quem enxerga | Analogia |
+|---|---|---|---|---|
+| **Registradores** | poucos por thread | a mais rápida | só a thread | o que você tem na mão |
+| **Compartilhada** (*shared*) | 48 KiB por bloco | muito rápida | as threads do bloco | a mesa do grupo |
+| **Constante** (`__constant__`) | 64 KiB | rápida, só leitura | todas as threads | um cartaz na parede da sala |
+| **Global** | 4 GiB | a mais lenta | todas as threads | o arquivo no subsolo |
+
+Entre o kernel e a memória global existe ainda uma **cache L2** de apenas **1 MiB**, que guarda os dados lidos há pouco.
+
+Na v1 **tudo fica na memória global**: os filtros, a tabela, os IPs e os resultados. É a opção mais simples, e é o que "ingênuo" quer dizer no nome da versão. As versões seguintes vão mexer exatamente nisso. A seção 10.1 já mostrou que F4 tem 840 bytes e R4 tem 3 KB: são candidatos óbvios a morar na memória constante ou compartilhada.
+
+### 12.6 Por que a memória deve ser o gargalo
+
+Cada teste de filtro lê uma palavra de 8 bytes numa posição que veio de um hash, ou seja, imprevisível. Os três filtros grandes somam 28 MiB e a tabela tem 106 MiB. A cache L2 tem 1 MiB. Então a chance de a palavra pedida já estar na cache é pequena, e quase toda leitura vai até a memória principal da placa.
+
+Há dois jeitos de a memória limitar um programa:
+
+- **Por largura de banda:** a memória entrega um número máximo de bytes por segundo. Nesta placa o teto medido é de **92 GB/s**. Um programa que pede bytes nesse ritmo não fica mais rápido por mais que se otimize a conta.
+- **Por latência:** cada leitura isolada demora um certo tempo para chegar. Um programa que faz poucas leituras, uma dependendo da outra, espera por cada uma, mesmo usando uma fração pequena da largura de banda.
+
+O ipBF tem cara do segundo caso: a thread só sabe se vai ler F2 depois que a leitura de F1 voltou. Descobrir em qual dos dois casos o kernel está é o experimento E2. Para isso usamos o modelo da seção 10.1: cerca de 99 bytes pedidos por consulta na `synthetic` e 86 na `random`.
+
+### 12.7 Como se mede tempo numa GPU
+
+Aqui há uma pegadinha. Quando a CPU chama um kernel, a chamada **volta imediatamente**: a CPU só deixou o pedido na fila da GPU e seguiu em frente. Isso se chama execução **assíncrona**. Se você marcar o relógio da CPU antes e depois da chamada, vai medir o tempo de *fazer o pedido*, alguns microssegundos, e não o tempo do trabalho.
+
+É como medir quanto tempo uma pizza leva para ficar pronta cronometrando só a ligação para a pizzaria.
+
+A solução são os **eventos CUDA** (`cudaEvent`): marcas de tempo que entram na mesma fila da GPU. Coloca-se um evento antes e outro depois do kernel, espera-se a GPU chegar ao segundo, e pergunta-se a diferença. No projeto isso está embrulhado no `GpuTimer` (`src/cuda_utils.cuh`).
+
+A v1 mede quatro tempos por repetição:
+
+| Tempo | O que cobre |
+|---|---|
+| H2D | copiar os IPs da RAM para a GPU |
+| kernel | as consultas em si |
+| D2H | copiar os resultados de volta |
+| total | as três etapas juntas, do começo ao fim |
+
+E daí saem duas vazões: a **do kernel** (consultas ÷ tempo de kernel), que mostra do que a GPU é capaz, e a **de ponta a ponta** (consultas ÷ tempo total), que é o que um usuário de verdade perceberia. A comparação justa com a versão serial é a de ponta a ponta, porque a versão serial não precisa copiar nada.
+
+### 12.8 A v1 passo a passo
+
+1. A CPU carrega os dados, expande os prefixos e constrói os filtros e a tabela, como na v0.
+2. A CPU calcula o gabarito e roda a versão serial, que é validada (seção 9).
+3. Os filtros e a tabela são copiados para a GPU, uma vez (`DeviceIndex`, em `src/gpu.cuh`).
+4. Os IPs são copiados para a GPU, o kernel roda, os resultados voltam (`GpuRun`).
+5. **Validação:** o resultado da GPU tem de ser idêntico ao gabarito em 100% das consultas. Se não for, o programa mostra as diferenças e para, sem medir nada.
+6. **Medição:** 3 aquecimentos e 30 repetições das etapas do item 4, com mediana e IQR de cada tempo.
+
+Para rodar: `./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --gpu`
+
+```text
+(a preencher: saída real da v1)
+```
+
+### 12.9 E se o kernel acessar memória errada?
+
+Na CPU, ler fora de um vetor costuma derrubar o programa na hora. Na GPU, muitas vezes o kernel continua rodando e devolve lixo, ou corrompe outro dado em silêncio. Para pegar esse tipo de erro existe o `compute-sanitizer`, uma ferramenta da NVIDIA que acompanha cada acesso à memória feito pelo kernel e avisa quando algum cai fora do que foi reservado. No projeto ele roda com `make memcheck`, sobre a compilação de depuração. É lento, então usamos um lote pequeno de consultas.
 
 ---
 
@@ -757,17 +904,23 @@ Só para você saber onde isto vai dar. Nada desta seção é necessário para e
 |---|---|
 | **ASN** | número que identifica uma organização na internet. Aqui faz o papel de next hop. |
 | **Bits por item (`c`)** | tamanho do filtro em bits dividido pelo número de chaves distintas. |
+| **Bloco (*block*)** | grupo de threads da GPU lançado junto. Na v1 tem 256 threads. |
 | **Bloom filter** | vetor de bits que responde "não, com certeza" ou "talvez". |
 | **CIDR** | a notação `endereço/comprimento`, como `10.1.0.0/16`. |
 | **Colisão** | duas chaves diferentes que caem na mesma posição. |
+| **Divergência** | threads do mesmo warp seguindo caminhos diferentes; o warp executa um caminho de cada vez. |
 | **Entrada (*entry*)** | o par (endereço, comprimento) depois da expansão. É a chave dos filtros e da tabela. |
 | **Expansão de prefixos** | trocar um `/L` por vários prefixos do próximo comprimento em {8, 16, 24, 32}. |
+| **Evento CUDA** | marca de tempo colocada na fila da GPU, usada para medir kernels e cópias. |
 | **Falso positivo (FP)** | o filtro diz "talvez" para algo que não está no conjunto. |
 | ***Fill ratio*** | fração de bits acesos num filtro. |
 | ***Forward* / *reverse*** | as duas ordens de leitura dos octetos (F1 a F4 e R1 a R4). |
 | ***Ground truth*** | o gabarito: implementação independente e exata usada para conferir. |
+| **H2D / D2H** | cópia de dados do host para o device, e de volta. |
 | **Hash** | função que transforma bytes num número que parece aleatório, mas é determinístico. |
+| ***Host* / *device*** | a CPU com a RAM, e a GPU com a VRAM. |
 | **IQR** | intervalo interquartil, medida de variação das medições. |
+| ***Kernel*** | função marcada com `__global__` que roda na GPU, uma cópia por thread. |
 | ***Linear probing*** | na colisão, tentar o escaninho seguinte. |
 | ***Load factor*** | fração de escaninhos ocupados na tabela hash. |
 | **LPM** | *longest prefix match*: vale o prefixo mais longo que cobre o endereço. |
@@ -781,6 +934,8 @@ Só para você saber onde isto vai dar. Nada desta seção é necessário para e
 | **Rodada** | uma das até quatro tentativas de uma consulta: /32, /24, /16, /8. |
 | ***Seed*** | número que parametriza o hash. Seeds diferentes dão hashes sem relação entre si. |
 | **Trie** | árvore em que cada nível corresponde a um bit (ou símbolo) da chave. |
+| **VRAM** | a memória própria da placa de vídeo. |
+| ***Warp*** | grupo de 32 threads da GPU que executam a mesma instrução juntas. |
 | ***Workload*** | o conjunto de consultas usado num experimento (synthetic, random, caida). |
 
 ---
@@ -857,4 +1012,39 @@ Para ser independente. Se ele usasse as entradas expandidas, um erro na expansã
 <details><summary>Resposta</summary>
 
 No resultado, nada: todo "talvez" é conferido na tabela. No tempo, piora, porque haverá mais visitas inúteis à tabela, e cada uma é um acesso aleatório caro à memória.
+</details>
+
+**11.** São 1.000 consultas e blocos de 256 threads. Quantos blocos são lançados, e quantas threads saem sem fazer nada?
+
+<details><summary>Resposta</summary>
+
+`ceil(1000 / 256) = 4` blocos, ou 1.024 threads. As 24 últimas calculam um índice de 1.000 a 1.023, veem que `i >= n` e saem.
+</details>
+
+**12.** Por que não basta marcar o relógio da CPU antes e depois da chamada do kernel?
+
+<details><summary>Resposta</summary>
+
+Porque a chamada é assíncrona: ela volta assim que o pedido entra na fila da GPU, antes de o trabalho ser feito. O relógio mediria só o tempo de fazer o pedido. Usam-se eventos CUDA, que entram na mesma fila.
+</details>
+
+**13.** Num warp, 31 threads param em F1 na primeira rodada e 1 thread vai até a rodada /8. Quanto tempo o warp leva?
+
+<details><summary>Resposta</summary>
+
+O tempo da thread mais demorada. As outras 31 ficam ociosas esperando. Isso é o custo da divergência.
+</details>
+
+**14.** A v1 reescreve a consulta para a GPU?
+
+<details><summary>Resposta</summary>
+
+Não. O kernel chama a mesma `ipbf_lookup` da versão serial, que é compilada para CPU e GPU por causa de `__host__ __device__`. Só mudam os ponteiros dentro do `IpbfView`, que na GPU apontam para a memória do device.
+</details>
+
+**15.** Por que a comparação justa com a versão serial usa o tempo de ponta a ponta, e não só o do kernel?
+
+<details><summary>Resposta</summary>
+
+Porque na GPU os IPs precisam ser copiados para a placa e os resultados copiados de volta, e esse custo não existe na versão serial. Ignorá-lo faria a GPU parecer melhor do que ela é para quem usa o programa.
 </details>
