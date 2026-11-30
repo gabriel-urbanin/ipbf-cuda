@@ -7,6 +7,8 @@
     python3 scripts/sweep.py e3b           # table size, one prefix in K (v1, serial, counters)
     python3 scripts/sweep.py e4            # counters and divergence at the defaults
     python3 scripts/sweep.py versions      # every GPU version back to back, and the 16-byte-slot layout
+    python3 scripts/sweep.py e3v           # every GPU version at every table size
+    python3 scripts/sweep.py e5v           # block size on the v3 kernels
     python3 scripts/sweep.py all --dry-run # list every point and whether it is done
 
 The sweep is resumable: every finished point is logged in
@@ -41,7 +43,7 @@ THREADS_PER_BLOCK = [64, 128, 256, 512, 1024]
 BATCHES = [10_000, 30_000, 100_000, 300_000, 1_000_000, 3_000_000, 10_000_000]
 BITS_PER_ITEM = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64]
 PREFIX_SAMPLES = [1, 4, 16, 64, 256, 1024]
-GPU_VERSIONS = ["v1", "v2", "v3a", "v3a-shared", "v3b"]   # measured back to back by the `versions` sweep
+GPU_VERSIONS = ["v1", "v2", "v3a", "v3a-shared", "v3b", "v3c"]   # measured back to back by the `versions` sweep
 SERIAL_BATCH_IN_SIZE_SWEEPS = 1_000_000   # serial runs of E3/E3b use fewer queries (time budget)
 
 
@@ -91,17 +93,45 @@ def points_e3b(workloads):
     return size_sweep("e3b", workloads, [(f"sample={k}", ["--prefix-sample", str(k)]) for k in PREFIX_SAMPLES])
 
 
+VERSION_ROUNDS = 3   # the whole set is repeated, interleaved, to measure the run-to-run spread
+
+
 def points_versions(workloads):
-    """Every GPU version at the full batch, then the 16-byte-slot layout (GPU and CPU)."""
+    """Every GPU version at the full batch, then the 16-byte-slot layout (GPU and CPU).
+
+    Kernel time differs by a few percent between program runs of the same
+    version, more than the spread inside one run. Small effects can only be
+    judged against that, so the set is measured VERSION_ROUNDS times in
+    interleaved order (rounds are told apart by their timestamp in the CSV).
+    """
+    out = []
+    for k in range(1, VERSION_ROUNDS + 1):
+        name = "default" if k == 1 else f"round={k}"
+        for w in workloads:
+            for v in GPU_VERSIONS:
+                out.append(point("versions", w, v, name, RELEASE, ["--gpu", v], facts=(k == 1)))
+            out.append(point("versions", w, "v2+s16", name, SLOT16, ["--gpu", "v2"], facts=(k == 1)))
+            if k == 1:
+                lim = ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]
+                out.append(point("versions", w, "serial", name, RELEASE, lim))
+                out.append(point("versions", w, "serial+s16", name, SLOT16, lim))
+    return out
+
+
+def points_e3v(workloads):
+    """Every kernel version at every table size: where the optimizations pay off and where they stop."""
     out = []
     for w in workloads:
-        for v in GPU_VERSIONS:
-            out.append(point("versions", w, v, "default", RELEASE, ["--gpu", v], facts=True))
-        out.append(point("versions", w, "v2+s16", "default", SLOT16, ["--gpu", "v2"], facts=True))
-        lim = ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]
-        out.append(point("versions", w, "serial", "default", RELEASE, lim))
-        out.append(point("versions", w, "serial+s16", "default", SLOT16, lim))
+        for k in PREFIX_SAMPLES:
+            for v in ["v1", "v2", "v3a", "v3b", "v3c"]:
+                out.append(point("e3v", w, v, f"sample={k}", RELEASE, ["--prefix-sample", str(k), "--gpu", v]))
     return out
+
+
+def points_e5v(workloads):
+    """Block size again, on the v3 kernels (v3b one thread per query, v3c with compaction)."""
+    return [point("e5v", w, v, f"tpb={t}", RELEASE, ["--gpu", v, "--threads-per-block", str(t)], facts=True)
+            for w in workloads for v in ["v3b", "v3c"] for t in THREADS_PER_BLOCK]
 
 
 def points_e4(workloads):
@@ -109,7 +139,7 @@ def points_e4(workloads):
 
 
 SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b,
-          "versions": points_versions}
+          "versions": points_versions, "e3v": points_e3v, "e5v": points_e5v}
 
 
 def sh(cmd):

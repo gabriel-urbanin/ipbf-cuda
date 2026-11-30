@@ -8,6 +8,8 @@
 //   v3a         + parameters, F4 and R4 in constant memory
 //   v3a-shared  + parameters in constant memory, F4 and R4 copied to shared memory (E8 alternative)
 //   v3b         + remainders by multiplication
+//   v3c         + compaction of the surviving queries inside each block (lookup_kernel_compact)
+//   v4          v3c at the block size chosen by the E5 sweep
 //
 // Every version tests the same filters in the same order (decision D9).
 // The instrumented build (-DIPBF_STATS) compiles the same kernels with the
@@ -101,10 +103,110 @@ __global__ void lookup_kernel(const uint32_t* __restrict__ ips, int n, uint32_t*
 }
 
 // ---------------------------------------------------------------------------
+// Kernel with block-level compaction (v3c)
+// ---------------------------------------------------------------------------
+
+// In lookup_kernel a warp executes a filter test even when only one or two of
+// its 32 threads still need it: most queries are rejected by F1, and queries
+// finish in different rounds. Here the threads of a block cooperate instead.
+// Each round has two phases, and before each one the queries that are still
+// in play are packed into a list in shared memory, so the first threads of
+// the block take one query each and the remaining warps do nothing:
+//
+//   phase A   F1 for every query still unresolved;
+//   phase B   F2..F4, R1..R4 and the table probe for the queries that passed F1.
+//
+// A query that is rejected, or passes the filters but is not in the table,
+// goes to the list of the next round. Every query still goes through F1..F4,
+// R1..R4 and the table in that order with early exit, exactly as in
+// ipbf_lookup (decision D9); only the thread that runs it changes. The
+// instrumented build checks this: its counters must equal the serial ones.
+//
+// Shared memory: three lists of blockDim.x query numbers (16 bits each).
+template <unsigned FEAT, int PLACE>
+__global__ void lookup_kernel_compact(const uint32_t* __restrict__ ips, int n, uint32_t* __restrict__ out,
+                                      IpbfView arg IPBF_KERNEL_STATS_PARAM) {
+    extern __shared__ uint16_t lists[];
+    __shared__ uint32_t count[3];      // [0] unresolved at the start of the round, [1] passed F1, [2] next round
+    const IpbfView v = kernel_view<PLACE>(arg, nullptr);
+    IPBF_KERNEL_STATS_BEGIN
+
+    const uint32_t tid = threadIdx.x;
+    const int base = blockIdx.x * blockDim.x;
+    const uint32_t valid = static_cast<uint32_t>(n - base) < blockDim.x ? static_cast<uint32_t>(n - base) : blockDim.x;
+    uint16_t* live = lists;                       // unresolved queries of this round (unused in round 0)
+    uint16_t* pass = lists + blockDim.x;          // queries that passed F1 in this round
+    uint16_t* next = lists + 2 * blockDim.x;      // unresolved queries for the next round
+
+    if (tid == 0) { count[0] = valid; count[1] = 0; count[2] = 0; }
+    __syncthreads();
+
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        const uint32_t len = ipbf_round_len(r);
+
+        // Phase A: F1. In round 0 thread t simply takes query t.
+        if (tid < count[0]) {
+            const uint32_t q = r == 0 ? tid : live[tid];
+            const uint32_t addr = ipbf_round_addr(ips[base + q], r);
+            IPBF_COUNT(filters_tested[r][0]);
+            IPBF_LANES(r, 0);
+            if (ipbf_filter_pass<FEAT>(v, addr, len, 0)) {
+                pass[atomicAdd(&count[1], 1u)] = static_cast<uint16_t>(q);
+            } else {
+                IPBF_COUNT(exit_level[r][0]);
+                next[atomicAdd(&count[2], 1u)] = static_cast<uint16_t>(q);
+            }
+        }
+        __syncthreads();
+
+        // Phase B: the rest of the chains and the table, for the F1 survivors.
+        if (tid < count[1]) {
+            const uint32_t q = pass[tid];
+            const uint32_t addr = ipbf_round_addr(ips[base + q], r);
+            int f = 1;
+            for (; f < IPBF_NUM_FILTERS; ++f) {
+                IPBF_COUNT(filters_tested[r][f]);
+                IPBF_LANES(r, f);
+                if (!ipbf_filter_pass<FEAT>(v, addr, len, f)) break;
+            }
+            IPBF_COUNT(exit_level[r][f]);
+            bool resolved = false;
+            if (f == IPBF_NUM_FILTERS) {
+                IPBF_COUNT(filter_passes);
+                IPBF_LANES(r, IPBF_NUM_FILTERS);
+                uint32_t next_hop;
+                if (table_find<FEAT>(v, addr, len, &next_hop IPBF_STATS_ARG)) {
+                    IPBF_COUNT(table_hits);
+                    IPBF_COUNT(rounds[r]);
+                    out[base + q] = next_hop;
+                    resolved = true;
+                }
+            }
+            if (!resolved) next[atomicAdd(&count[2], 1u)] = static_cast<uint16_t>(q);
+        }
+        __syncthreads();
+
+        // The next-round list becomes the live list. Every thread swaps its own
+        // pointers the same way; thread 0 moves the counters.
+        if (tid == 0) { count[0] = count[2]; count[1] = 0; count[2] = 0; }
+        uint16_t* swap = live; live = next; next = swap;
+        __syncthreads();
+    }
+
+    // Whatever is still unresolved after the /8 round has no route.
+    if (tid < count[0]) {
+        IPBF_COUNT(rounds[IPBF_NUM_ROUNDS]);
+        out[base + live[tid]] = NO_ROUTE;
+    }
+
+    IPBF_KERNEL_STATS_END
+}
+
+// ---------------------------------------------------------------------------
 // Versions
 // ---------------------------------------------------------------------------
 
-enum GpuKernel { K_V1, K_V2, K_V3A, K_V3A_SHARED, K_V3B };
+enum GpuKernel { K_V1, K_V2, K_V3A, K_V3A_SHARED, K_V3B, K_V3C };
 
 struct GpuVersion {
     const char* label;      // --gpu value and CSV version
@@ -120,6 +222,7 @@ inline const GpuVersion* gpu_versions(int* count) {
         {"v3a", K_V3A, 256, "v2 + parameters, F4 and R4 in constant memory"},
         {"v3a-shared", K_V3A_SHARED, 256, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
         {"v3b", K_V3B, 256, "v3a + remainders by multiplication"},
+        {"v3c", K_V3C, 256, "v3b + compaction of surviving queries inside each block"},
     };
     *count = static_cast<int>(sizeof versions / sizeof versions[0]);
     return versions;
@@ -192,6 +295,18 @@ inline void gpu_kernel_dispatch(GpuKernel kernel, const DeviceIndex& index, int 
         case K_V3A:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_CONST, 0) break;
         case K_V3A_SHARED: IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_SHARED, index.small_bytes) break;
         case K_V3B:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD, PLACE_CONST, 0) break;
+        case K_V3C: {
+            // Compaction kernel: three lists of `threads` 16-bit query numbers in shared memory.
+            const size_t list_bytes = 3 * static_cast<size_t>(threads) * sizeof(uint16_t);
+            if (occupancy) {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    occupancy, lookup_kernel_compact<IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD, PLACE_CONST>, threads, list_bytes));
+            } else {
+                lookup_kernel_compact<IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD, PLACE_CONST><<<blocks, threads, list_bytes, stream>>>(
+                    d_ips, n, d_out, index.view IPBF_KERNEL_STATS_ARG);
+            }
+            break;
+        }
     }
 #undef IPBF_DISPATCH
 }

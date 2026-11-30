@@ -143,7 +143,7 @@ static void usage(const char* prog) {
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
             "  --gpu [VERSION]     time a CUDA kernel instead of the serial ipBF: v1 (default), v2, v3a,\n"
-            "                      v3a-shared, v3b. The CSV version column gets the same label.\n"
+            "                      v3a-shared, v3b, v3c. The CSV version column gets the same label.\n"
             "  --threads-per-block N   threads per block for --gpu (default: the version's own, at most 1024)\n",
             prog, prog);
 }

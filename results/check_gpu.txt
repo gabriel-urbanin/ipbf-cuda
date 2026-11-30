@@ -1,0 +1,22 @@
+=== GPU 0: NVIDIA GeForce GTX 1050 Ti ===
+Compute capability     : 6.1
+SMs                    : 6
+Global memory          : 4.00 GiB
+Shared mem / block     : 48 KiB
+L2 cache               : 1024 KiB
+Max threads / block    : 1024
+Max threads / SM       : 2048
+Peak bandwidth (theor.): 112.1 GB/s
+CUDA driver / runtime  : 13.0 / 12.9
+SAXPY (16M)            : 2.559 ms, effective bandwidth 78.7 GB/s (70% of peak)
+
+Random 8-byte reads (4M threads x 8 reads each, median of 7 runs)
+  buffer        independent positions      chained positions
+      0.5 MiB      9.13 G reads/s (292.2 GB/s)      8.75 G reads/s (280.1 GB/s)
+      4.0 MiB      1.10 G reads/s ( 35.2 GB/s)      1.09 G reads/s ( 34.9 GB/s)
+     32.0 MiB      0.79 G reads/s ( 25.4 GB/s)      0.80 G reads/s ( 25.6 GB/s)
+    128.0 MiB      0.78 G reads/s ( 24.9 GB/s)      0.79 G reads/s ( 25.3 GB/s)
+    256.0 MiB      0.78 G reads/s ( 24.9 GB/s)      0.79 G reads/s ( 25.1 GB/s)
+  (GB/s counts one 32-byte memory sector per read)
+
+CUDA environment OK.
