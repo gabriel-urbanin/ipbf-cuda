@@ -2,11 +2,11 @@
 
 Este guia explica, sem pressa, tudo o que você precisa saber para entender a versão serial do ipBF (a **v0**) e o gabarito exato que valida os resultados. Ele foi escrito para quem está no primeiro ano de computação: cada ideia vem com uma analogia do dia a dia, depois um exemplo com números pequenos que dá para conferir na mão, e por fim o nome da função que vai implementar aquilo.
 
-> **Situação em 29/11/2026.** A v0 está implementada e validada: o resultado é idêntico ao gabarito em 100% das consultas, nas duas cargas de trabalho. Os arquivos e funções citados aqui existem em `src/`. Todos os números do guia foram calculados ou medidos de verdade: os exemplos de hash usam MurmurHash3 com seed 42 (o autoteste do programa confere vários deles), e os números da tabela de rotas vêm do RIB `rib.20261101.0000.bz2`.
+> **Situação em 30/11/2026.** Todas as versões do plano (v0 a v5) estão implementadas, validadas e medidas. A v0 está implementada e validada: o resultado é idêntico ao gabarito em 100% das consultas, nas duas cargas de trabalho. Os arquivos e funções citados aqui existem em `src/`. Todos os números do guia foram calculados ou medidos de verdade: os exemplos de hash usam MurmurHash3 com seed 42 (o autoteste do programa confere vários deles), e os números da tabela de rotas vêm do RIB `rib.20261101.0000.bz2`.
 
 Os termos técnicos ficam em inglês (*hash*, *next hop*, *prefix*, *false positive*), porque é assim que aparecem no código e nos outros documentos. A especificação formal continua em [ipBF.md](ipBF.md). Este guia é a versão "conversada" dela.
 
-**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU e a seção 13 mostra o que as medições dela ensinam. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
+**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU, a seção 13 mostra o que as medições dela ensinam, e a seção 14 conta o que aconteceu com cada otimização. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
 
 ---
 
@@ -1006,16 +1006,9 @@ O gráfico de cima mostra quanto tempo a GPU gasta por **etapa de warp** (um war
 - Enquanto a estrutura é pequena, o custo fica em **5 nanossegundos**, e não muda com o tamanho. É o custo das contas: um hash, três divisões e um desvio, para o warp inteiro.
 - No tamanho real, sobe para 8 ns na `random` e 19 ns na `synthetic`. A diferença é a memória.
 
-Com isso dá para dividir o tempo do kernel:
+É tentador concluir daí que o tempo do kernel é a soma de duas parcelas, "contas" (5 ns por etapa) mais "memória" (o resto), e sair dividindo: tantos por cento de um, tantos do outro. **Essa conta está errada**, e a seção 14 mostra por quê: quando otimizamos as contas, o tempo no tamanho real não mudou. As duas coisas não se somam. Enquanto umas threads esperam a memória, outras fazem contas, e no tamanho real quem manda é a espera.
 
-| Carga | Tempo do kernel | Parte das contas (5,2 ns por etapa) | Parte da memória |
-|---|---|---|---|
-| synthetic | 87 ms | 27% | 73% |
-| random | 72 ms | 63% | 37% |
-
-Essa divisão supõe que o custo das contas, medido com a tabela pequena, é o mesmo com a tabela grande. É uma boa aproximação, não uma medida direta.
-
-Uma surpresa: o custo não sobe quando a estrutura passa de 1 MiB, o tamanho da cache L2. Ele só sobe acima de umas dezenas de MiB. A placa tem milhares de threads em andamento ao mesmo tempo, e enquanto umas esperam a memória, outras fazem contas. A espera fica escondida até certo ponto.
+O que este gráfico mostra de sólido é outra coisa: o custo por etapa cresce com o tamanho da estrutura, e não há degrau em 1 MiB, o tamanho da cache L2. Ele só sobe acima de umas dezenas de MiB.
 
 O gráfico de baixo é a CPU: 13 ns por leitura quando tudo cabe na cache, 65 a 73 ns no tamanho real. Na versão serial, cerca de **80% do tempo é espera por memória**. Isso responde a uma das hipóteses da seção 10.1 sobre por que ela perde para a trie.
 
@@ -1029,24 +1022,175 @@ A medida acompanha a linha laranja em todos os tamanhos e fica várias ordens de
 
 ### 13.8 Largura de banda (E2)
 
-![Largura de banda efetiva](../results/plots/e2_banda.png)
+A primeira ideia foi comparar o kernel com o teto de 92 GB/s da placa, medido com um SAXPY. O kernel pede 11 a 12 GB/s, bem abaixo disso, e a conclusão parecia ser "não é a memória que limita".
 
-O kernel pede cerca de 11 a 12 GB/s de dados. Mesmo supondo que cada leitura traz um bloco inteiro de 32 bytes, são 40 a 42 GB/s, menos da metade dos 92 GB/s que a placa entrega. **A v1 não está no limite de largura de banda.**
+A comparação estava errada, e vale entender o motivo. O SAXPY lê a memória **em sequência**, um dado depois do outro. A consulta lê posições **sorteadas por um hash**. São dois regimes muito diferentes para a memória, como a diferença entre ler um livro inteiro e consultar mil palavras soltas num dicionário. O teto certo é o de leituras aleatórias, e ele está na seção 14.4.
 
-### 13.9 Resumo: onde vale a pena mexer
+### 13.9 Resumo: o que as medições da v1 sugeriam
 
-| Ideia | O que os dados dizem |
+| Ideia | O que os dados da v1 diziam |
 |---|---|
 | Escolher melhor o `c` (bits por item) | Ganho imediato, sem mudar código: com `c = 2` o kernel fica 18% a 25% mais rápido, com 0,4% a 3% de falsos positivos. |
-| Executar menos etapas (v3) | As contas são 63% do tempo na `random`. F2, F3 e F4 nunca rejeitam nada nas rodadas /24, /16 e /8, e são cerca de 30% das etapas executadas. Pular essas etapas é um desvio do artigo, e a decisão é sua. |
-| Contas mais baratas (v3) | Cada etapa faz três divisões com divisor variável, uma operação lenta na GPU. Dá para trocar por multiplicações que dão o mesmo resultado. |
-| Menos leituras caras (v2 e v3) | A memória é 73% do tempo na `synthetic`. As leituras caras são F1, R1, R2 e a tabela. |
+| Contas mais baratas e menos etapas (v3) | Parecia o maior ganho, pelo "piso" de 5 ns por etapa. |
+| Menos leituras caras (v2 e v3) | As leituras caras são F1, R1, R2 e a tabela. |
 | Tamanho de bloco e ocupação (v4) | Sem efeito: a ocupação já é de 100%. |
 | Cópias (v5) | 28% do tempo de ponta a ponta no lote de 10 milhões. |
 
+A seção 14 conta o que aconteceu quando cada ideia foi implementada. Adiantando: a segunda linha estava errada, a primeira e a última estavam certas.
+
 ---
 
-## 14. Glossário
+## 14. As versões otimizadas: o que funcionou e o que não
+
+Depois de medir, implementamos todas as etapas do plano. Cada versão é a anterior mais uma mudança, e todas continuam testando os oito filtros na ordem do artigo (decisão D9) com 16 bits por item (decisão D10). Para escolher a versão: `--gpu v2`, `--gpu v3b`, e assim por diante.
+
+### 14.1 O que cada versão muda
+
+**v2: avisar que os dados não mudam.** O kernel só lê os filtros e a tabela. A função `__ldg` faz uma leitura "somente leitura", que avisa a placa de que ninguém vai escrever ali. Em placas antigas isso liberava um caminho de leitura mais rápido.
+
+**v3a: guardar o que é pequeno em memória rápida.** As dimensões dos filtros e os dois filtros minúsculos (F4, com 840 bytes, e R4, com 3 KB) vão para a **memória constante**, o "cartaz na parede" da seção 12.5. Testamos também copiá-los para a memória compartilhada de cada bloco.
+
+**v3b: resto de divisão sem dividir.** Cada teste de filtro calcula três restos (`h % x`, `h % y`, `h % z`). Dividir é uma das contas mais lentas que existem. Mas dá para obter o mesmo resto com duas multiplicações, se guardarmos de antemão o "inverso" do divisor.
+
+A ideia, com `1000 % 7`:
+
+```text
+de antemão:   m = 2^32 / 7 = 613566756      guardado junto com o filtro
+quociente:    q = (1000 × m) / 2^32 = 142   uma multiplicação (dividir por 2^32 é só pegar a metade alta)
+resto:        r = 1000 − 142 × 7 = 6        outra multiplicação
+conferindo:   1000 % 7 = 6
+```
+
+O quociente estimado pode ficar 1 abaixo do verdadeiro, e nesse caso o resto sai maior que o divisor; uma comparação conserta. O autoteste confere que o resultado é idêntico ao de `%` para todos os divisores que o programa usa. Função: `ipbf_fastmod` em `src/ipbf.cuh`.
+
+**v3c: compactação.** Lembra da seção 13.4? Depois do F1, sobram 2 threads por warp, mas o warp inteiro continua trabalhando por causa delas. A ideia da compactação é reorganizar a fila. Dentro de cada bloco, as consultas que ainda não terminaram anotam seu número numa lista em memória compartilhada. Aí as *primeiras* threads do bloco pegam uma consulta cada, e os warps restantes ficam sem nada para fazer.
+
+É como um supermercado com 8 caixas e uma ou duas pessoas em cada fila: junta-se todo mundo em 1 ou 2 filas cheias e fecham-se os outros caixas. Cada consulta continua passando pelos mesmos filtros, na mesma ordem. Só muda *qual thread* cuida dela.
+
+**v4: tamanho do bloco.** Repetir o experimento E5 nos kernels da v3.
+
+**v5a: memória fixada (*pinned*).** A memória comum de um programa pode ser movida pelo sistema operacional a qualquer momento. Por isso, para copiar da RAM para a GPU, o driver primeiro copia os dados para uma área dele, e só depois manda para a placa: duas cópias. Memória **fixada** é memória que o sistema promete não mover. A cópia vai direto.
+
+**v5b: *streams*.** Uma *stream* é uma fila de trabalho da GPU. Com várias, dá para dividir o lote em pedaços e fazer a cópia de um pedaço enquanto o kernel processa outro, como uma linha de montagem.
+
+### 14.2 O resultado no tamanho real
+
+![Tempo por versão](../results/plots/versoes_tempo.png)
+
+Todas as versões foram medidas na mesma sessão, três vezes cada, intercaladas. Tempo de ponta a ponta para 10 milhões de consultas (entre parênteses, só o kernel):
+
+| Versão | synthetic | random |
+|---|---|---|
+| v1 | 99,8 ms (75,9) | 88,5 ms (66,1) |
+| v2 | 99,7 ms (75,8) | 89,0 ms (66,0) |
+| v3a | 99,9 ms (75,6) | 88,5 ms (65,7) |
+| v3b | 99,7 ms (75,8) | 87,8 ms (65,5) |
+| v3c | 99,9 ms (76,3) | 92,4 ms (69,3) |
+| v5a | **83,0 ms** (75,8) | **73,7 ms** (65,5) |
+| v5b | 84,6 ms | 74,1 ms |
+
+- **v2, v3a e v3b não mudaram nada**: o kernel varia 1% ou menos.
+- **v3c ficou mais lenta**, até 5% na `random`.
+- **v5a foi a única que ganhou**: 17% a menos de ponta a ponta.
+- **v5b não acrescentou nada** à v5a.
+
+Quatro otimizações clássicas de GPU, quatro resultados nulos. Por quê?
+
+### 14.3 A pista: com a tabela pequena, elas funcionam
+
+Repetimos a medição com tabelas de rotas menores (como na seção 13.6).
+
+![Tempo em relação à v1 conforme o tamanho da tabela](../results/plots/e3v_tamanho.png)
+
+O gráfico mostra o tempo de cada versão dividido pelo da v1. Abaixo de 1 é mais rápido.
+
+- Com a tabela pequena (à esquerda), **a v3a é 25% mais rápida e a v3b chega a ser duas vezes mais rápida**. As otimizações fazem exatamente o que deveriam.
+- Conforme a tabela cresce, as linhas sobem em direção a 1. No tamanho real (à direita), o ganho sumiu.
+
+Então as otimizações não estão erradas. Elas aceleram as **contas**. Só que, no tamanho real, as contas não são o que segura o kernel.
+
+### 14.4 O teto: leituras aleatórias
+
+Se não são as contas, é a memória. Para ter certeza, medimos a placa diretamente com um programa mínimo, sem ipBF nenhum: milhões de threads fazendo leituras em posições sorteadas de um vetor (`make check`).
+
+| Tamanho do vetor | Leituras aleatórias por segundo |
+|---|---|
+| 0,5 MiB (cabe na cache) | 10,4 bilhões |
+| 4 MiB | 1,24 bilhão |
+| 32 MiB | 0,91 bilhão |
+| 128 MiB | 0,89 bilhão |
+| 256 MiB | 0,88 bilhão |
+
+Quando o vetor não cabe na cache, a placa entrega **cerca de 0,9 bilhão de leituras aleatórias por segundo**, e ponto. Não importa como o código é escrito: esse é o limite do hardware. É 12 vezes menos do que com o vetor na cache.
+
+Agora contamos as leituras da v1 que caem fora da cache: as dos três filtros grandes (F1, R1 e R2) e as da tabela. Os contadores dão cerca de 55 milhões por lote, nas duas cargas.
+
+![Leituras fora da cache da v1 e o teto da placa](../results/plots/e2_banda.png)
+
+**A v1 já trabalha a 82% do teto na carga `synthetic` e a 93% na `random`.** Não há espaço para ir mais rápido sem fazer menos leituras. Isso explica tudo de uma vez:
+
+- contas mais baratas não ajudam, porque as threads esperam a memória de qualquer jeito;
+- a compactação não ajuda, porque não diminui o número de leituras;
+- o tamanho do bloco não ajuda, pelo mesmo motivo;
+- filtros menores **ajudam** (seção 13.5), porque aí as leituras de filtro passam a caber na cache.
+
+E corrige a seção 13.8: comparado com o teto certo, o kernel está sim no limite da memória.
+
+### 14.5 Compactação: funcionou, e não adiantou
+
+![O que a compactação mudou](../results/plots/v3c_compactacao.png)
+
+Este é o resultado mais instrutivo. Olhe os três painéis:
+
+1. **Threads ativas por warp:** na `random`, subiram de 10,7 para 25,8 de 32. A compactação fez o que prometia.
+2. **Etapas executadas por warps:** caíram de 8,6 milhões para 3,6 milhões. Menos da metade do trabalho de "contas".
+3. **Tempo do kernel:** não caiu. Subiu um pouco.
+
+E os contadores da versão compactada são **idênticos** aos da versão serial: cada consulta passou exatamente pelos mesmos testes. A otimização está correta e atinge a métrica que mirava. Ela só mirava a métrica errada. O pequeno aumento de tempo vem do custo de organizar as listas: as threads de um bloco precisam esperar umas pelas outras várias vezes.
+
+A lição vale para qualquer otimização: **melhorar uma métrica intermediária não garante melhorar o tempo**. Só o gargalo importa.
+
+O tamanho do bloco (v4) continuou sem efeito nos kernels novos, com uma exceção para pior: a v3c com blocos de 1.024 threads ficou bem mais lenta na `random` (120 ms).
+
+### 14.6 Cópias: memória fixada sim, streams não
+
+Com memória fixada, cada cópia de 40 MB caiu de cerca de 12 ms para 3,3 ms. É o ganho de 17% da v5a.
+
+As streams não ajudaram. Depois da memória fixada, as cópias somam menos de 7 ms num total de 83, então há pouco a sobrepor. E pedaços pequenos pioram: com pedaços de 250 mil consultas o total sobe para 92 ms na `synthetic`, porque cada pedaço paga o custo fixo de uma chamada (seção 13.2).
+
+### 14.7 O slot de 16 bytes
+
+A decisão D7 tinha deixado em aberto o formato do escaninho da tabela. Com 12 bytes, um em cada quatro escaninhos fica "partido" entre dois blocos de 32 bytes da memória, e lê-lo custa duas buscas. Com 16 bytes (4 de enchimento) isso nunca acontece.
+
+Medido: o kernel fica **3% mais rápido** nas duas cargas. É pouco, mas é coerente com tudo acima: é a única mudança de layout que reduz leituras fora da cache. O preço é uma tabela 33% maior (142 MiB em vez de 106) e uma versão serial 2% a 4% mais lenta. Fica disponível como opção de compilação (`make slot16`); as comparações entre versões continuam em 12 bytes.
+
+### 14.8 Resultado final
+
+![Speedup por tamanho de lote](../results/plots/e1_speedup.png)
+
+Com 10 milhões de consultas, na mesma sessão:
+
+| | synthetic | random |
+|---|---|---|
+| ipBF serial | 5.073 ms | 4.829 ms |
+| Trie | 3.176 ms | 1.454 ms |
+| v1 | 99,8 ms | 88,5 ms |
+| v5a (final) | 83,0 ms | 73,7 ms |
+| Ganho da v5a sobre a serial | **61 vezes** | **65 vezes** |
+| Ganho da v5a sobre a trie | 38 vezes | 20 vezes |
+
+O que aprendemos, em ordem de importância:
+
+1. **Paralelizar deu quase todo o ganho.** Da serial para a v1: 51 a 55 vezes. De todas as otimizações juntas: mais 1,2 vez.
+2. **O gargalo é o número de leituras fora da cache.** A placa faz 0,9 bilhão por segundo, e a consulta do ipBF, com filtros de 16 bits, precisa de 5,5 por IP.
+3. **Só o que diminui essas leituras acelera o kernel:** filtros menores (seção 13.5) e o slot de 16 bytes.
+4. **Medir antes de otimizar não basta: é preciso medir a coisa certa.** A primeira leitura dos dados (seção 13.6) apontava para as contas. Foi implementando e medindo de novo que o engano apareceu.
+
+Uma observação sobre as medições: a própria GPU muda de ritmo entre sessões. O kernel da v1 levou 84 ms numa sessão e 76 ms em outra, no mesmo dia. Por isso todas as comparações acima foram feitas na mesma sessão, com as versões intercaladas.
+
+---
+
+## 15. Glossário
 
 | Termo | Significado |
 |---|---|
@@ -1055,6 +1199,7 @@ O kernel pede cerca de 11 a 12 GB/s de dados. Mesmo supondo que cada leitura tra
 | **Bloco (*block*)** | grupo de threads da GPU lançado junto. Na v1 tem 256 threads. |
 | **Bloom filter** | vetor de bits que responde "não, com certeza" ou "talvez". |
 | **CIDR** | a notação `endereço/comprimento`, como `10.1.0.0/16`. |
+| **Compactação** | juntar numa lista os itens que ainda precisam de trabalho, para que poucas threads cheias os processem. |
 | **Colisão** | duas chaves diferentes que caem na mesma posição. |
 | **Divergência** | threads do mesmo warp seguindo caminhos diferentes; o warp executa um caminho de cada vez. |
 | **Entrada (*entry*)** | o par (endereço, comprimento) depois da expansão. É a chave dos filtros e da tabela. |
@@ -1076,12 +1221,16 @@ O kernel pede cerca de 11 a 12 GB/s de dados. Mesmo supondo que cada leitura tra
 | ***Next hop*** | para onde o roteador manda o pacote. |
 | **`NO_ROUTE`** | `0xFFFFFFFF`, a resposta para "nenhum prefixo cobre este IP". |
 | **Ocupação** | fração das vagas de thread de um multiprocessador da GPU que o kernel consegue preencher. |
+| **Memória fixada (*pinned*)** | memória do host que o sistema não move; permite copiar direto para a GPU. |
 | **Octeto** | um dos quatro grupos de 8 bits do endereço IPv4. |
 | **Prefixo** | os primeiros `L` bits de um endereço. Identifica um bloco. |
 | ***Probe*** | cada escaninho visitado numa busca na tabela. |
 | **RIB** | a tabela de rotas completa de um roteador. O RouteViews publica cópias. |
 | **Rodada** | uma das até quatro tentativas de uma consulta: /32, /24, /16, /8. |
+| **Setor** | bloco de 32 bytes em que a memória da GPU é buscada. |
 | ***Seed*** | número que parametriza o hash. Seeds diferentes dão hashes sem relação entre si. |
+| ***Stream*** | fila de trabalho da GPU; filas diferentes podem andar ao mesmo tempo. |
+| **Teto de leituras aleatórias** | quantas leituras em posições sorteadas a placa consegue fazer por segundo: cerca de 0,9 bilhão fora da cache. |
 | **Trie** | árvore em que cada nível corresponde a um bit (ou símbolo) da chave. |
 | **VRAM** | a memória própria da placa de vídeo. |
 | ***Warp*** | grupo de 32 threads da GPU que executam a mesma instrução juntas. |
@@ -1089,7 +1238,7 @@ O kernel pede cerca de 11 a 12 GB/s de dados. Mesmo supondo que cada leitura tra
 
 ---
 
-## 15. Perguntas de revisão
+## 16. Perguntas de revisão
 
 Tente responder antes de abrir cada resposta.
 
@@ -1217,4 +1366,32 @@ Que a ocupação já era máxima com qualquer tamanho. O kernel usa poucos regis
 <details><summary>Resposta</summary>
 
 Porque encolher só os filtros muda também a taxa de falsos positivos, e a tabela continua grande demais para a cache. Encolhendo tudo junto, sobra apenas o custo das contas, que pode então ser subtraído do tempo no tamanho real.
+</details>
+
+**19.** A compactação reduziu as etapas executadas pela metade e o tempo não caiu. O que isso diz sobre o gargalo?
+
+<details><summary>Resposta</summary>
+
+Que o gargalo não eram as etapas executadas (as contas), e sim as leituras de memória fora da cache. A compactação não muda o número de leituras: cada consulta continua lendo os mesmos filtros. A placa já estava perto do seu limite de leituras aleatórias por segundo.
+</details>
+
+**20.** Por que comparar o kernel com o SAXPY (92 GB/s) levou a uma conclusão errada?
+
+<details><summary>Resposta</summary>
+
+Porque o SAXPY lê a memória em sequência, e a consulta lê em posições sorteadas. O limite da placa para leituras aleatórias é muito menor. Comparado com o teto certo (0,9 bilhão de leituras por segundo), o kernel está a 82% a 93% do limite.
+</details>
+
+**21.** As versões v3a e v3b não aceleraram nada no tamanho real, mas com a tabela pequena foram até duas vezes mais rápidas. As otimizações estão certas ou erradas?
+
+<details><summary>Resposta</summary>
+
+Estão certas: elas tornam as contas mais baratas, e isso aparece quando as contas são o gargalo (tabela pequena, tudo na cache). No tamanho real o gargalo é a memória, e contas mais baratas só fazem as threads chegarem mais cedo à espera.
+</details>
+
+**22.** Por que usar pedaços pequenos na v5b piorou o tempo?
+
+<details><summary>Resposta</summary>
+
+Porque cada pedaço paga um custo fixo de chamada do kernel e de início das cópias. Com muitos pedaços pequenos esse custo se multiplica, e não há ganho de sobreposição que compense, já que as cópias com memória fixada são uma parte pequena do total.
 </details>

@@ -83,12 +83,25 @@ make selftest   # built-in correctness tests, needs no data files
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries_random.bin --workload random
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin --workload synthetic --gpu   # v1 kernel
 make memcheck ARGS="data/processed/prefixes.txt data/processed/queries.bin --gpu --limit 200000 --reps 1 --warmup 0"   # compute-sanitizer
-make check      # re-runs the environment test
+make check      # environment test, sequential bandwidth and random-read ceiling
 make stats      # instrumented build with software counters (docs/MEASUREMENT.md); never time it
 ./bin/ip_lookup_stats data/processed/prefixes.txt data/processed/queries.bin --workload synthetic
 ```
 
-**Current state: v1.** `bin/ip_lookup` expands the prefixes, builds the eight filters and the hash table on the CPU, and checks the serial result against an exact LPM ground truth. It then times one version with 3 warm-ups and 30 repetitions (median and IQR): the serial ipBF by default, the naive CUDA kernel with `--gpu`, or the ground-truth trie with `--time-truth`. The GPU result is validated against the ground truth before it is timed, and the program exits with an error on any mismatch. New to the algorithm or to CUDA? Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) (in Portuguese).
+**Current state: all versions (v0 to v5) implemented and measured.** `bin/ip_lookup` expands the prefixes, builds the eight filters and the hash table on the CPU, and checks the serial result against an exact LPM ground truth. It then times one version with 3 warm-ups and 30 repetitions (median and IQR): the serial ipBF by default, a CUDA kernel with `--gpu <version>`, or the ground-truth trie with `--time-truth`. A GPU result is validated against the ground truth before it is timed, and the program exits with an error on any mismatch. New to the algorithm or to CUDA? Read [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) (in Portuguese).
+
+| `--gpu` version | What it adds | Measured effect at the real table size |
+|---|---|---|
+| `v1` | naive kernel, everything in global memory | 51 to 55× the serial version end to end |
+| `v2` | read-only loads (`__ldg`) | none |
+| `v3a`, `v3a-shared` | parameters, F4 and R4 in constant (or shared) memory | none (25% faster with a small table) |
+| `v3b` | remainders by multiplication | none (up to 2× faster with a small table) |
+| `v3c` | compaction of surviving queries in each block | 1 to 5% slower |
+| `v4` | v3b at the chosen block size | block size makes no difference |
+| `v5a` | pinned host buffers | 17% less end-to-end time: 61 to 65× the serial version |
+| `v5b` | chunks pipelined over streams | nothing over v5a |
+
+The kernel is bound by random memory reads, which is why only the copy optimization shows at full size; see `docs/MEASUREMENT.md` section 8.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -102,8 +115,9 @@ make stats      # instrumented build with software counters (docs/MEASUREMENT.md
 | `--csv PATH` | append one row per timed repetition (schema in `docs/MEASUREMENT.md`) | off |
 | `--check-truth N` | check the ground truth by brute force on N queries | off |
 | `--unique-ids` | use the prefix index as next hop, so "identical" means "same prefix matched" | off |
-| `--gpu` | time the CUDA kernel (v1) instead of the serial ipBF: H2D, kernel, D2H and total (CSV version `v1`) | off |
+| `--gpu [VERSION]` | time a CUDA kernel instead of the serial ipBF: H2D, kernel, D2H and total. The CSV version column gets the version label | off (`v1` when no version is given) |
 | `--threads-per-block N` | threads per block for `--gpu` | 256 |
+| `--chunk N`, `--streams N` | chunk size and stream count of the pipelined version `v5b` | 2500000, 2 |
 | `--prefix-sample K` | keep one prefix in K (smaller routing table, for the size sweeps) | 1 |
 | `--facts-csv PATH` | append counters, per-filter sizes and occupancy in long format | off |
 | `--time-truth` | time the ground-truth trie instead of the serial ipBF (CSV version `trie`) | off |
@@ -116,6 +130,8 @@ Sweeps and figures:
 ```bash
 python3 scripts/sweep.py all --dry-run   # list the grid and what is already done
 python3 scripts/sweep.py all             # run it (resumable; about 40 minutes; keep the machine idle)
+python3 scripts/sweep.py versions        # every GPU version in interleaved rounds (also e3v, e5v, e6p)
+make slot16                              # bin/ip_lookup_slot16: 16-byte table slots, labels get +s16
 make plots                               # results/plots/*.pdf and .png from the CSVs
 make ptxas                               # registers and shared memory per kernel
 ```
@@ -179,9 +195,9 @@ docs/ref/                original paper PDF (not versioned)
 setup_wsl_cuda.sh        full WSL setup
 requirements.txt         Python packages for the data and plotting scripts
 Makefile                 sm_61 build (release, selftest, debug, memcheck, stats)
-src/check_gpu.cu         environment test (properties + bandwidth)
+src/check_gpu.cu         environment test (properties, SAXPY bandwidth, random-read benchmark)
 src/main.cu              command line, validation and timing of the serial, GPU and trie versions
-src/gpu.cuh              v1: lookup kernel, device copy of the index, H2D/kernel/D2H timing
+src/gpu.cuh              kernels of every GPU version, device copy of the index, timing, pipeline
 src/murmur3.cuh          MurmurHash3_x86_32 (host + device)
 src/ipbf.cuh             filter keys, 3D indexing, table probe, 4-round lookup (host + device)
 src/ipbf_build.cuh       prefix expansion, filter sizing, filter and table build (host)

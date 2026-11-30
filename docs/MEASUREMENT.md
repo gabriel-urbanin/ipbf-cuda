@@ -118,3 +118,33 @@ The stats build with `--gpu` exits with an error unless (1) the kernel output ma
 ### Figures
 
 `make plots` regenerates `results/plots/*.pdf` and `.png` from the CSVs (the folder is not versioned). Scripts are in `scripts/plots/`, labels are in Portuguese for the report. Rules they follow: one y-scale per panel (a second measure gets its own panel), the two workloads side by side, colours fixed per version (v1 blue, serial orange, trie aqua).
+
+## 8. Versions, the random-read ceiling and what they taught
+
+### More sweeps
+
+| Sweep | Grid | Runs per point |
+|---|---|---|
+| `versions` | v1, v2, v3a, v3a-shared, v3b, v3c, v5a, v5b, v2+s16, v5a+s16 at 10^7, in three interleaved rounds | plus serial and trie at 10^7 once, and serial at 10^6 for both slot layouts |
+| `e3v` | `--prefix-sample` 1 … 1024 × v1, v2, v3a, v3b, v3c | kernel time against table size per version |
+| `e5v` | threads per block 64 … 1024 × v3b, v3c | block size on the v3 kernels |
+| `e6p` | chunk 250k, 1M, 2.5M, 5M × streams 1, 2, 4 | pipeline tuning for v5b, with v5a as reference |
+
+`python3 scripts/sweep.py all` is the v1 campaign (E1, E3, E3b, E4, E5); the sweeps above are run by name.
+
+### Rounds
+
+Kernel time differs between program runs of the same version by more than the spread inside one run, and both the CPU and the GPU change speed between sessions (the v1 kernel took 84 ms in one session and 76 ms in another on the same day). So versions are compared only within one session, in interleaved rounds; a round is identified in the CSV by its timestamp. An effect smaller than the spread between rounds is reported as "no measurable effect".
+
+### The right ceiling: random reads
+
+`make check` measures two ceilings. SAXPY gives the bandwidth for sequential streaming (about 92 GB/s). The gather benchmark gives the rate of random 8-byte reads over buffers from 0.5 to 256 MiB: about 10 G reads/s when the buffer fits in the cache and about 0.9 G reads/s when it does not, whether or not each position depends on the previous value. The lookup kernels read at hashed positions, so the second number is their ceiling. The output of the session is kept in `results/check_gpu.txt`.
+
+Experiment E2 as first run compared the kernel with the SAXPY ceiling and concluded it was not memory-bound. That was the wrong reference. Against the random-read ceiling, counting the reads that miss the cache (F1, R1, R2 and table probes, from the counters), v1 is at 82 to 93%.
+
+### Two interpretations that the later measurements refuted
+
+Kept here so they are not repeated:
+
+- **"Kernel time = arithmetic + memory".** E3b showed about 5 ns per warp-stage when everything is cached, and more at full size, and the first analysis split the full-size time into those two parts. The parts do not add: halving the arithmetic (v3b) and halving the warp-stage executions (v3c) left the full-size time unchanged. While some threads wait for memory others compute, so at full size only the memory side shows.
+- **"Fewer warp-stage executions means less time".** Compaction raised the active lanes from 33% to 80% on random and cut warp-stage executions by 58%, with counters identical to the serial version, and the kernel got slower. An intermediate metric improving is not evidence that time will.

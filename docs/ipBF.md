@@ -86,6 +86,8 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D7. Table slot layout.**
 - [x] 12-byte slot `{uint32 addr, uint32 len, uint32 next_hop}`. `len == 0` marks an empty slot (no real entry has length 0). Other layouts (16-byte padded slot, separate key and value arrays) are left to v2, where they can be measured.
 
+- Outcome of the v2 measurement (2026-11-30, final campaign): with 16-byte padded slots the GPU kernel is about 3% faster on both workloads (run-to-run spread under 0.2% in that session), the serial version is 2 to 4% slower, and the table grows from 106 to 142 MiB. A 12-byte slot straddles a 32-byte memory sector in 2 of every 8 positions; padding removes those extra fetches. The 16-byte layout is available as a build option (`make slot16`, CSV labels get `+s16`). The default stays at 12 bytes so that every recorded comparison between versions uses one layout. Separate key and value arrays were not measured.
+
 **D8. Table capacity.**
 - [x] Exact: `capacity = ceil(entries / load_factor)`, slot `= hash % capacity`, linear probing with wrap-around. Not rounded to a power of two, so a load-factor sweep hits the requested values. Default load factor 0.5.
 
@@ -104,6 +106,7 @@ Choices made inside the freedom that D2 and D3 leave. They are fixed in `src/ipb
 - **Prime rule.** Per filter, `ceil(c · n / 64)` words with `n` the number of distinct keys, then the three distinct, odd, consecutive primes with the smallest product that reaches it (floor 3·5·7). `c` is a floating-point value. `--dims` overrides the rule for one filter.
 - **Why distinct and odd.** With `x == y` the indices `h % x` and `h % y` are always equal and only `1/x` of the words is reachable. A factor of 2 would tie one index to `ρ = h % 64`. With distinct odd primes, `h → (i, j, k, ρ)` is a bijection on `h mod 64xyz` (Chinese remainder theorem): the 3DBF is a 1D Bloom filter with `k = 1` under a fixed permutation. Only the product `x·y·z` affects the false-positive rate, not the shape.
 - **Hash limit.** The hash has 32 bits, so a filter is limited to 2^26 words (2^32 bits).
+- **What limits the GPU kernel.** At the real table size the kernel is bound by random memory reads, not by arithmetic or divergence: the card delivers about 0.9 billion random 8-byte reads per second outside the cache (`make check`), and v1 already performs 82 to 93% of that counting only F1, R1, R2 and the table. Read-only loads, constant memory, division-free indexing and compaction therefore change nothing at full size, although they halve the kernel time when the table is small enough to be cached. Only fewer uncached reads help: smaller filters (experiment E3) and 16-byte slots.
 - **Constant keys.** Zeroed octets make some forward keys constant: F4 in the /24 round, F3 and F4 in /16, F2 to F4 in /8. v0 still tests all eight filters in every round, as the paper does. Skipping them would be an optimization and a documented deviation.
 
 ## 5. Serial vs. CUDA
