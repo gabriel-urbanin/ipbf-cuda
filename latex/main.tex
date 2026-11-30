@@ -1,0 +1,108 @@
+% Relatorio final: IP lookup com Bloom Filter 3D (ipBF), serial e CUDA.
+% Um arquivo .tex por secao (ver docs/PROPOSAL.md, secao 7).
+% Compilar:  latexmk -pdf main.tex   (ou pdflatex main.tex, duas vezes)
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+
+% Nomes de arquivos, funcoes e variaveis do codigo (aceita _ sem escape).
+\newcommand{\cod}[1]{\texttt{\detokenize{#1}}}
+% Opcao de linha de comando com dois hifens.
+\newcommand{\opt}[1]{\texttt{-{}-\detokenize{#1}}}
+% Marca o que ainda falta fazer ou medir.
+\newcommand{\pendente}[1]{\textit{[Pendente: #1]}}
+
+\title{Busca de rotas IPv4 com Bloom Filter 3D (ipBF):\\
+       implementação serial e em CUDA}
+\author{Gabriel Urbanin Tavares\\[0.5em]
+        \small Arquitetura e Programação de Computadores Paralelos (APCP) -- UFMG}
+\date{Versão de trabalho: 30 de novembro de 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Este relatório documenta o projeto, a implementação e a avaliação de um
+mecanismo de busca de rotas IPv4 (\emph{longest prefix match}) baseado no
+ipBF, um conjunto de oito Bloom Filters 3D, comparando uma versão serial em
+CPU com versões em CUDA numa GTX 1050 Ti. Com uma tabela BGP real de 1,16
+milhão de prefixos e lotes de 10 milhões de consultas, o kernel mais simples já
+é de 51 a 55 vezes mais rápido que a versão serial, e a versão final de 61 a 65
+vezes. As otimizações clássicas do kernel (leituras somente leitura, memória
+constante, aritmética sem divisão, compactação, tamanho de bloco) não têm
+efeito no tamanho real da tabela, embora dobrem a velocidade com tabelas
+pequenas: medimos que o kernel ingênuo já opera a 82\% a 93\% do limite da
+placa para leituras aleatórias de memória. O relatório registra as decisões de
+projeto, os erros encontrados no artigo original, a validação contra um
+gabarito exato e também as interpretações que se mostraram erradas ao longo do
+trabalho.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\input{introducao}
+\input{ambiente}
+\input{dados}
+\input{metodologia}
+\input{experimentos}
+\input{resultados}
+\input{conclusao}
+
+\begin{thebibliography}{9}
+
+\bibitem{ipbf}
+R.~Patgiri, S.~K.~Borgohain e S.~Nayak.
+\newblock ipBF: A Fast and Accurate IP Address Lookup Using 3D Bloom Filter.
+\newblock Em \emph{Intelligent Systems Design and Applications (ISDA 2018)},
+  AISC 941, Springer, 2020, p.~182--191.
+\newblock doi:10.1007/978-3-030-16660-1\_18.
+
+\bibitem{dharmapurikar}
+S.~Dharmapurikar, P.~Krishnamurthy e D.~E.~Taylor.
+\newblock Longest Prefix Matching Using Bloom Filters.
+\newblock Em \emph{Proceedings of ACM SIGCOMM 2003}, p.~201--212.
+
+\bibitem{bloom}
+B.~H.~Bloom.
+\newblock Space/Time Trade-offs in Hash Coding with Allowable Errors.
+\newblock \emph{Communications of the ACM}, 13(7):422--426, 1970.
+
+\bibitem{knuth}
+D.~E.~Knuth.
+\newblock \emph{The Art of Computer Programming, Volume 3: Sorting and
+  Searching}, 2\textordfeminine{} edição, seção 6.4.
+\newblock Addison-Wesley, 1998.
+
+\bibitem{murmur}
+A.~Appleby.
+\newblock MurmurHash3 (projeto SMHasher).
+\newblock \url{https://github.com/aappleby/smhasher}.
+
+\bibitem{routeviews}
+University of Oregon.
+\newblock Route Views Project.
+\newblock \url{http://www.routeviews.org/}.
+
+\bibitem{rfc4632}
+V.~Fuller e T.~Li.
+\newblock Classless Inter-domain Routing (CIDR): The Internet Address
+  Assignment and Aggregation Plan.
+\newblock RFC 4632, 2006.
+
+\bibitem{rfc7300}
+J.~Haas e J.~Mitchell.
+\newblock Reservation of Last Autonomous System (AS) Numbers.
+\newblock RFC 7300, 2014.
+
+\end{thebibliography}
+
+\end{document}

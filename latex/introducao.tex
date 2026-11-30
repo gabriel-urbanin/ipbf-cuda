@@ -1,0 +1,134 @@
+\section{Introdução}
+\label{sec:introducao}
+
+\subsection{O problema}
+
+Todo pacote que chega a um roteador traz um endereço IP de destino. O
+roteador não conhece o caminho completo até esse destino: ele só precisa
+decidir por qual saída encaminhar o pacote. Essa saída é chamada de
+\emph{next hop}, e a operação de descobri-la é o \emph{IP lookup}.
+
+A tabela de rotas não tem uma linha por endereço. Ela guarda blocos de
+endereços, escritos na notação CIDR~\cite{rfc4632}, como \cod{10.1.0.0/16}:
+o número depois da barra diz quantos bits iniciais são fixos, e esses bits
+formam o \emph{prefixo}. Os blocos podem ficar um dentro do outro, de modo que
+um mesmo endereço pode pertencer a vários deles. A regra da Internet é que vale
+o prefixo mais longo, ou seja, o bloco mais específico. Essa regra é o
+\emph{longest prefix match} (LPM).
+
+Um roteador de núcleo resolve esse problema milhões de vezes por segundo sobre
+uma tabela com mais de um milhão de prefixos. Como cada consulta é independente
+das outras, o problema é um bom candidato a paralelização em GPU.
+
+\subsection{Objetivo}
+
+O objetivo do trabalho é projetar, implementar e otimizar um mecanismo de IP
+lookup para IPv4 baseado na estrutura probabilística \textbf{Bloom Filter 3D},
+em C++ com CUDA. O projeto precisa:
+
+\begin{itemize}
+  \item construir os filtros a partir de uma tabela BGP real (RouteViews);
+  \item processar em lotes, na GPU, os endereços de destino de um tráfego
+        (a proposta previa traços da CAIDA; como o acesso não foi obtido, foram
+        usadas cargas sintéticas);
+  \item validar os resultados contra uma implementação de referência em CPU;
+  \item medir e explicar o desempenho de cada otimização.
+\end{itemize}
+
+\subsection{O algoritmo base}
+
+O algoritmo implementado é o \textbf{ipBF}~\cite{ipbf}: oito Bloom Filters 3D,
+quatro sobre o endereço na ordem normal e quatro na ordem invertida, mais uma
+tabela hash que guarda o next hop. A ideia geral vem do esquema clássico de LPM
+com Bloom filters~\cite{dharmapurikar}: o filtro é uma estrutura pequena que
+responde depressa ``com certeza não está'' ou ``talvez esteja'', e só no
+segundo caso se consulta a tabela exata, que é grande e cara de acessar.
+
+O artigo do ipBF, porém, deixa várias lacunas: ele trata apenas da presença de
+um endereço exato (não de prefixos), contém erros nas equações e não traz
+nenhuma avaliação experimental. Boa parte deste relatório documenta como essas
+lacunas foram fechadas (Seção~\ref{sec:decisoes}) e o que as medições mostram
+sobre as afirmações do artigo (Seção~\ref{sec:resultados}).
+
+\subsection{Plano de versões}
+
+O trabalho foi dividido em versões, cada uma medida com o mesmo protocolo
+(Seção~\ref{sec:protocolo}). A Tabela~\ref{tab:versoes} mostra o plano e o
+estado atual.
+
+\begin{table}[htbp]
+\centering
+\caption{Plano de versões e resultado de cada etapa (tempo de ponta a ponta, 10 milhões de consultas).}
+\label{tab:versoes}
+\begin{tabular}{llp{6.4cm}p{4.2cm}}
+\toprule
+Versão & Onde & O que é & Resultado \\
+\midrule
+v0 & CPU & ipBF serial, validado contra um LPM exato independente & base de comparação \\
+v1 & GPU & kernel ingênuo, filtros e tabela em memória global & 51 a 55 vezes a v0 \\
+v2 & GPU & leituras somente leitura (\cod{__ldg}) e layout da tabela & sem efeito; slot de 16 bytes: 3\% \\
+v3 & GPU & parâmetros e filtros pequenos em memória rápida, resto sem divisão,
+            menos divergência & sem efeito no tamanho real \\
+v4 & GPU & ajuste de tamanho de bloco e ocupação & sem efeito \\
+v5 & GPU & memória fixada e \emph{streams} & 17\% a menos; 61 a 65 vezes a v0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{O que já foi feito e o que já se sabe}
+
+Todas as versões do plano foram implementadas, validadas e medidas. Os pontos
+principais, detalhados nas seções seguintes, são:
+
+\begin{itemize}
+  \item A versão serial devolve exatamente a mesma resposta que o gabarito
+        em 100\% de 10 milhões de consultas, em duas cargas de trabalho
+        diferentes.
+  \item Adaptar o ipBF para LPM por expansão de prefixos multiplica a tabela
+        por 4: 1.160.795 prefixos viram 4.645.551 entradas.
+  \item Dos oito filtros, três fazem quase todo o trabalho (F1, R1 e R2).
+        Três outros (F2, F3 e F4) não rejeitaram nenhuma chave nas rodadas
+        /24, /16 e /8.
+  \item A taxa de falsos positivos do conjunto é baixa, mas não nula:
+        9 em 10 milhões numa carga e 332 em 7,3 milhões na outra. Nenhum deles
+        altera o resultado, porque a tabela hash confirma cada resposta.
+  \item Com as dimensões escolhidas como primos ímpares distintos, o filtro 3D
+        é matematicamente equivalente a um Bloom filter comum de mesmo tamanho.
+        O formato do ``cubo'' não muda a taxa de falsos positivos.
+  \item A base de comparação serial ficou em torno de 1,5 milhão de consultas
+        por segundo, com variação considerável entre execuções, atribuída ao
+        estado térmico e de energia do notebook.
+  \item Na CPU, a trie simples usada como gabarito é mais rápida que o ipBF
+        serial: 1,4 vez numa carga e 2,6 vezes na outra
+        (Seção~\ref{sec:res-trie}).
+  \item A v1, o kernel ingênuo em CUDA, devolve os mesmos resultados e
+        processa cerca de 90 a 100 milhões de consultas por segundo de ponta a
+        ponta: de 47 a 63 vezes a versão serial e de 14 a 46 vezes a trie
+        (Seção~\ref{sec:res-v1}).
+  \item As otimizações previstas para o kernel (v2, v3 e v4) não têm efeito no
+        tamanho real da tabela, embora cheguem a dobrar a velocidade quando a
+        tabela é pequena. O motivo foi medido: a placa faz cerca de 0,9 bilhão
+        de leituras aleatórias por segundo fora da cache, e o kernel ingênuo já
+        trabalha a 82\% a 93\% desse teto (Seção~\ref{sec:res-teto}).
+  \item A única otimização com ganho no tamanho real é a das cópias: com
+        memória fixada, o tempo de ponta a ponta cai 17\%. A versão final
+        processa de 120 a 136 milhões de consultas por segundo, de 61 a 65
+        vezes a versão serial e de 20 a 38 vezes a trie.
+  \item Só o que reduz leituras fora da cache acelera o kernel: filtros
+        menores que os de 16 bits por item, mesmo errando mais, e slots de 16
+        bytes na tabela.
+\end{itemize}
+
+Para quem quer ir direto ao ponto: a Tabela~\ref{tab:mudancas} lista o que
+mudou em relação ao artigo original e por quê, e a Tabela~\ref{tab:artigo}
+compara as afirmações do artigo com o que foi medido.
+
+\subsection{Organização do texto}
+
+A Seção~\ref{sec:ambiente} descreve a máquina e as restrições que ela impõe.
+A Seção~\ref{sec:dados} apresenta a tabela de rotas e as cargas de consulta.
+A Seção~\ref{sec:metodologia} explica o algoritmo, as decisões de
+implementação com suas justificativas, a validação e o protocolo de medição.
+A Seção~\ref{sec:experimentos} lista os experimentos, a
+Seção~\ref{sec:resultados} traz os resultados e a discussão, e a
+Seção~\ref{sec:conclusao} resume as conclusões.

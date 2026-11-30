@@ -8,7 +8,7 @@ This is the revised version of the original proposal. The profiling methodology 
 Design, implement and optimize an **IPv4 IP lookup (Longest Prefix Match, LPM) engine** based on the probabilistic **3D Bloom Filter** data structure, in C/C++ with CUDA. The project must:
 
 - populate the filter with a real BGP table (RouteViews);
-- process, in batches on the GPU, the destination IPs of real traffic (CAIDA);
+- process, in batches on the GPU, the destination IPs of real traffic (CAIDA; not obtained, see section 4, so generated workloads were used);
 - validate correctness against a CPU reference implementation;
 - measure and explain the performance of every optimization.
 
@@ -53,8 +53,8 @@ Reference measurements (`make check`): theoretical bandwidth of **112 GB/s**. Th
 
 - **Routing table:** a RIB snapshot from RouteViews (`route-views2`). `scripts/extract_prefixes.sh` converts it into `data/processed/prefixes.txt`, one unique IPv4 prefix per line in the format `a.b.c.d/len origin_ASN`. There are about 1 million prefixes. The origin ASN is used as a synthetic next hop.
 - **Queries:** `data/processed/queries.bin`, a sequence of little-endian `uint32` holding destination IPs in packet order.
-  - **Pending:** access to the CAIDA traces has been requested but not yet granted. For now the queries are **synthetic** (`pcap_to_queries.py --synthetic N`), with IPs drawn inside the prefixes. Once CAIDA access arrives, the same script converts the `.pcap.gz` files.
-  - CAIDA traces are anonymized with CryptoPAn (prefix-preserving, with a key that changes every year). Destination IPs therefore **do not correspond to real RouteViews prefixes**, and the match distribution will differ from a real router's. Experiments must state which workload was used, and results should be compared across both workloads.
+  - **CAIDA traces were not obtained.** Access was requested and never granted, so the definitive workloads are the two generated ones: `synthetic` (`pcap_to_queries.py --synthetic N`, IPs drawn inside the prefixes) and `random` (`--random N`, uniform 32-bit IPs). The pcap conversion path of the script was never used.
+  - CAIDA traces are anonymized with CryptoPAn (prefix-preserving, with a key that changes every year). Destination IPs therefore **do not correspond to real RouteViews prefixes**, and the match distribution will differ from a real router's. Experiments must state which workload was used, and results should be compared across both workloads. (Kept for the record: the same caveat would have applied had the traces arrived.)
 
 ## 5. Performance methodology (revised: no Nsight Compute)
 
@@ -110,5 +110,5 @@ The concrete experiments (E1–E9), the software counters, the bytes model and t
 
 ## 8. Pending items
 
-- [ ] CAIDA trace access (requested).
-- [ ] Optional: try an R575 (576.xx) driver to get `nvprof` metrics (experiment E9 in `docs/MEASUREMENT.md`).
+- CAIDA trace access: **closed, not obtained.** The synthetic and random workloads are definitive.
+- R575 (576.xx) driver for `nvprof` metrics (experiment E9): **not done.** The questions it would have answered were answered with software counters and the random-read benchmark.

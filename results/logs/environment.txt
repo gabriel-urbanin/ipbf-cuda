@@ -1,0 +1,12 @@
+# Environment of the measurements (2026-11-30)
+name, driver_version, memory.total [MiB]
+NVIDIA GeForce GTX 1050 Ti, 582.78, 4096 MiB
+Cuda compilation tools, release 12.9, V12.9.86
+Build cuda_12.9.r12.9/compiler.36037853_0
+g++-14 (Ubuntu 14.3.0-14ubuntu1) 14.3.0
+Ubuntu 26.04.1 LTS
+6.18.58.1-microsoft-standard-WSL2
+model name	: Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz
+               total        used        free      shared  buff/cache   available
+Mem:            3812        2625         631           7         706        1187
+4a4663a Docs for v2 to v5: study guide section 14, findings, corrected readings

@@ -1,0 +1,302 @@
+\section{Experimentos}
+\label{sec:experimentos}
+
+Esta seção lista os experimentos planejados para o projeto inteiro e descreve
+em detalhe os que já foram executados com a v0. Os resultados estão na
+Seção~\ref{sec:resultados}.
+
+\subsection{Plano de experimentos}
+
+Cada experimento responde a uma pergunta de desempenho sem depender de
+contadores de hardware (Tabela~\ref{tab:experimentos}). A definição completa
+está em \cod{docs/MEASUREMENT.md}.
+
+\begin{table}[htbp]
+\centering
+\caption{Experimentos planejados e estado atual.}
+\label{tab:experimentos}
+\begin{tabular}{lp{5.4cm}p{4.6cm}p{2.6cm}}
+\toprule
+Id & Pergunta & O que varia & Estado \\
+\midrule
+E1 & Quanto o CUDA é mais rápido que o serial? & versão e tamanho do lote &
+     feito \\
+E2 & O kernel é limitado por largura de banda ou por latência? & versão &
+     feito, com o teto de leituras aleatórias \\
+E3 & Importa os filtros caberem na cache? & bits por item; tamanho da tabela
+     (E3b); versão (E3v) & feito \\
+E4 & Quanto os \emph{warps} divergem por causa das saídas antecipadas? &
+     carga e versão & feito (v1 e v3c) \\
+E5 & Qual o melhor tamanho de bloco? & threads por bloco & feito (v1, v3b,
+     v3c) \\
+E6 & Para onde vai o tempo total? & versão e tamanho do lote & feito \\
+E7 & A afirmação do artigo sobre falsos positivos é verdadeira? & número de
+     entradas e dimensões & feito \\
+E8 & Vale a pena colocar os filtros pequenos em memória rápida? & local de F4
+     e R4: global, constante, compartilhada & feito \\
+E9 & Confirmação por hardware (opcional) & métricas do \cod{nvprof} &
+     não realizado \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experimentos executados na v0}
+
+Todos os experimentos desta etapa usam a tabela de 1.160.795 prefixos e lotes
+de 10 milhões de consultas, com os parâmetros padrão quando não se diz o
+contrário: 16 bits por item, fator de carga 0,5, semente 42 para os filtros e
+1042 para a tabela.
+
+\subsubsection{Validação}
+
+Antes de qualquer medição foram feitas as verificações descritas na
+Seção~\ref{sec:validacao}:
+
+\begin{enumerate}
+  \item autoteste (\cod{make selftest}) nos binários de \emph{release}, de
+        estatísticas e de depuração, e também no binário compilado com MSVC no
+        Windows;
+  \item comparação com o gabarito nas cargas \texttt{synthetic} e
+        \texttt{random}, com os ASNs reais e com identificadores únicos;
+  \item conferência do gabarito por força bruta em 2.000 consultas por carga;
+  \item execuções com parâmetros extremos: 0,5 e 2 bits por item, fator de
+        carga 0,95 e outro par de sementes (7 e 99);
+  \item teste dos testes, com quatro erros introduzidos de propósito.
+\end{enumerate}
+
+\subsubsection{Relatório de construção}
+
+A cada execução o programa imprime o resultado da expansão e, para cada filtro,
+o número de chaves distintas, as dimensões escolhidas, o tamanho em bytes, os
+bits por item realmente obtidos e a fração de bits ligados, medida e esperada
+pela Equação~\ref{eq:fill}. Para a tabela imprime a capacidade, o tamanho e o
+número médio e máximo de posições visitadas para achar uma chave armazenada.
+Esses números respondem a duas perguntas deixadas pelas decisões D2 e D3: se o
+hash espalha bem os bits e se os filtros dos níveis mais altos ficam saturados.
+
+\subsubsection{Contadores de software (base para E4 e E7)}
+
+O binário de estatísticas foi executado uma vez para cada carga. Dele saem a
+distribuição das saídas antecipadas por filtro e por rodada, o número médio de
+palavras de filtro lidas e de posições da tabela visitadas por consulta, e a
+taxa de falsos positivos. Os valores resumidos foram gravados em
+\cod{results/e7.csv}.
+
+Para o experimento E7 isso é apenas um ponto: a configuração padrão. A
+varredura do número de entradas e do tamanho dos filtros fica para depois.
+Para o E4, os contadores da versão serial mostram onde as consultas param, mas
+a medida de divergência propriamente dita (quantas threads de cada \emph{warp}
+continuam ativas em cada nível) só existe na GPU.
+
+\subsubsection{Base serial do E1}
+
+A versão serial foi medida com o protocolo completo (3 aquecimentos e 30
+repetições) nas duas cargas, com o lote inteiro de 10 milhões de consultas. A
+máquina estava sem outros programas em uso (carga média do sistema de 0,02
+antes do início) e ligada à tomada. As 60 repetições estão em
+\cod{results/e1.csv}, associadas ao \emph{commit} \cod{e063cfa}.
+
+A varredura do tamanho do lote ($10^4$ a $10^7$) ainda não foi feita. Ela
+será executada com todas as versões na mesma sessão.
+
+\subsection{Experimentos executados na v1}
+
+\subsubsection{Validação}
+
+As verificações da Seção~\ref{sec:v1}: comparação com o gabarito nas duas
+cargas (com ASNs e com identificadores únicos), parâmetros extremos, três
+tamanhos de bloco, lotes pequenos, \cod{compute-sanitizer} e dois erros
+introduzidos de propósito.
+
+\subsubsection{E1 e E6: tempo e divisão do tempo}
+
+Numa mesma sessão, com a máquina sem outros programas em uso, foram medidos em
+sequência, para cada carga: a v1, a versão serial e a trie. Cada medição seguiu
+o protocolo completo (3 aquecimentos e 30 repetições) com o lote de 10 milhões
+de consultas. Para a v1 ficam registrados os tempos de H2D, kernel e D2H de
+cada repetição, o que responde ao E6 para esta versão. As 180 repetições estão
+em \cod{results/e1.csv}, associadas ao \emph{commit} \cod{3d6bf1b}.
+
+\subsubsection{E2: estimativa de largura de banda}
+
+A largura de banda efetiva da v1 foi estimada dividindo os bytes pedidos por
+consulta (modelo da Seção~\ref{sec:protocolo}, com as médias dos contadores da
+versão serial) pelo tempo de kernel. É uma estimativa porque os contadores vêm
+da CPU; como o kernel executa a mesma função sobre as mesmas consultas, as
+contagens de leituras são as mesmas.
+
+\subsubsection{Conferência com o nvprof}
+
+O mesmo código foi compilado no Windows e executado sob o \cod{nvprof} em modo
+\emph{trace} (\cod{scripts/win_profile.sh}), que mede o tempo de cada kernel e
+de cada cópia de forma independente dos eventos CUDA. O resultado está em
+\cod{results/nvprof_v1_naive.csv}.
+
+\subsection{Campanha de medição da v1}
+\label{sec:campanha}
+
+Depois de validada, a v1 foi medida numa campanha de 156 configurações, todas
+com o protocolo completo (3 aquecimentos e 30 repetições), numa única sessão de
+cerca de 40 minutos com a máquina sem outros programas em uso. Todas as linhas
+estão associadas ao \emph{commit} \cod{8bea9ef}. A
+Tabela~\ref{tab:campanha} descreve as varreduras.
+
+\begin{table}[htbp]
+\centering
+\caption{Varreduras da campanha de medição da v1.}
+\label{tab:campanha}
+\begin{tabular}{lp{5.6cm}p{4.2cm}l}
+\toprule
+Id & O que varia & O que roda em cada ponto & Arquivo \\
+\midrule
+E5 & threads por bloco: 64, 128, 256, 512, 1.024 & v1 & \cod{e5.csv} \\
+E1, E6 & lote: $10^4$, $3 \cdot 10^4$, $10^5$, $3 \cdot 10^5$, $10^6$,
+  $3 \cdot 10^6$, $10^7$ & v1, serial e trie, em sequência & \cod{e1.csv} \\
+E3, E7 & bits por item: de 1/16 a 64, dobrando & v1 ($10^7$), serial ($10^6$)
+  e contadores & \cod{e3.csv} \\
+E3b & um prefixo em cada $K$: 1, 4, 16, 64, 256, 1.024 & v1 ($10^7$), serial
+  ($10^6$) e contadores & \cod{e3b.csv} \\
+E4 & carga & contadores, parâmetros padrão & \cod{e4_facts.csv} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Três observações sobre o desenho da campanha:
+
+\begin{itemize}
+  \item \textbf{O E3 sozinho não separa memória de contas.} Diminuir os filtros
+        aumenta os falsos positivos, e cada consulta passa a visitar mais a
+        tabela hash, que nunca cabe na cache. O E3 responde ``qual tamanho de
+        filtro é o mais rápido'', e não ``o kernel é limitado por memória?''.
+        Por isso foi acrescentado o \textbf{E3b}, que diminui a própria tabela
+        de rotas (opção \opt{prefix-sample}): filtros e tabela encolhem
+        juntos, até caberem na cache. O gabarito é construído com os mesmos
+        prefixos amostrados, de modo que a validação continua valendo.
+  \item \textbf{A versão serial nas varreduras de tamanho usa $10^6$
+        consultas}, e não $10^7$, para manter a campanha curta. O E1 mostra que
+        a vazão serial não depende do tamanho do lote, o que torna os números
+        comparáveis.
+  \item \textbf{A análise usa os contadores da mesma configuração.} O tempo do
+        kernel é dividido pelo número de etapas executadas por \emph{warps}, e
+        o tempo serial pelo número de leituras de memória.
+\end{itemize}
+
+Os registradores por thread foram lidos do relatório do compilador
+(\cod{make ptxas}): 28 no kernel cronometrado.
+
+\subsection{Campanha final: todas as versões}
+\label{sec:campanha-final}
+
+Depois de implementadas as versões v2 a v5, uma segunda campanha mediu todas
+elas, de novo com o protocolo completo. A Tabela~\ref{tab:campanha-final}
+descreve as varreduras. As versões foram comparadas em \textbf{três rodadas
+intercaladas} na mesma sessão, com a versão serial e a trie medidas na mesma
+sessão para o cálculo dos \emph{speedups}. Os identificadores de código são
+\cod{5b5ac93} e, para E3v e E5v, \cod{a6c6145}, que tem os mesmos kernels.
+
+\begin{table}[htbp]
+\centering
+\caption{Varreduras da campanha final.}
+\label{tab:campanha-final}
+\begin{tabular}{lp{6.8cm}p{4.2cm}}
+\toprule
+Id & O que varia & Arquivo \\
+\midrule
+versões & v1, v2, v3a (constante e compartilhada), v3b, v3c, v5a, v5b e os
+  binários com slot de 16 bytes, com $10^7$ consultas, em três rodadas; serial
+  e trie com $10^7$ & \cod{versions.csv} \\
+E3v & tamanho da tabela (um prefixo em cada 1 a 1.024) para v1, v2, v3a, v3b e
+  v3c & \cod{e3v.csv} \\
+E5v & threads por bloco para v3b e v3c & \cod{e5v.csv} \\
+E6p & tamanho do pedaço (250 mil a 5 milhões) e número de \emph{streams} (1, 2,
+  4) da v5b & \cod{e6p.csv} \\
+E1 & tamanho do lote, com serial, trie, v1 e v5a & \cod{e1.csv} \\
+E4 & contadores e divergência da v1 e da v3c & \cod{e4_facts.csv} \\
+teto & leituras aleatórias da placa na mesma sessão (\cod{make check}) &
+  \cod{check_gpu.txt} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O E3v é o experimento que explica os resultados: ele mede cada versão com a
+tabela de rotas reduzida, de modo que se vê em que tamanhos uma otimização tem
+efeito. O \emph{benchmark} de leituras aleatórias foi acrescentado ao teste de
+ambiente quando ficou claro que a referência de largura de banda usada até
+então (SAXPY) não se aplicava ao padrão de acesso da consulta.
+
+\subsection{Como reproduzir}
+
+\begingroup\small
+\begin{verbatim}
+# dados
+scripts/download_routeviews.sh 2026.11 20261101 0000
+scripts/extract_prefixes.sh data/routeviews/rib.20261101.0000.bz2
+source .venv/bin/activate
+python scripts/pcap_to_queries.py --synthetic 10000000 \
+    --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
+python scripts/pcap_to_queries.py --random 10000000 \
+    -o data/processed/queries_random.bin
+
+# autoteste e base serial (E1)
+make && make selftest
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin \
+    --workload synthetic --experiment E1 --csv results/e1.csv
+./bin/ip_lookup data/processed/prefixes.txt \
+    data/processed/queries_random.bin \
+    --workload random --experiment E1 --csv results/e1.csv
+
+# v1 (acrescentar --gpu); a trie usa --time-truth
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin \
+    --workload synthetic --experiment E1 --csv results/e1.csv --gpu
+make memcheck ARGS="data/processed/prefixes.txt \
+    data/processed/queries_random.bin --gpu --limit 200000 \
+    --reps 1 --warmup 0"
+METRICS=trace scripts/win_profile.sh v1_naive data/processed/prefixes.txt \
+    data/processed/queries.bin --gpu --reps 10 --warmup 1
+
+# campanha de medicao da v1
+python3 scripts/sweep.py all --dry-run
+python3 scripts/sweep.py all
+
+# campanha final: todas as versoes
+make slot16 && make check
+python3 scripts/sweep.py versions
+python3 scripts/sweep.py e3v
+python3 scripts/sweep.py e5v
+python3 scripts/sweep.py e6p
+python3 scripts/sweep.py e1
+python3 scripts/sweep.py e4
+make plots
+
+# uma versao especifica, por exemplo a final
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin \
+    --workload synthetic --gpu v5a
+
+# contadores de software (E7)
+make stats
+./bin/ip_lookup_stats data/processed/prefixes.txt \
+    data/processed/queries.bin \
+    --workload synthetic --experiment E7 --csv results/e7.csv
+./bin/ip_lookup_stats data/processed/prefixes.txt \
+    data/processed/queries_random.bin \
+    --workload random --experiment E7 --csv results/e7.csv
+
+# validacao mais rigorosa e parametros extremos (exemplos)
+./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin \
+    --unique-ids --check-truth 2000 --reps 1 --warmup 0
+./bin/ip_lookup data/processed/prefixes.txt \
+    data/processed/queries_random.bin \
+    --bits-per-item 0.5 --reps 1 --warmup 0
+\end{verbatim}
+\endgroup
+
+\subsection{Experimentos não realizados}
+
+\begin{itemize}
+  \item A repetição com tráfego real não será feita: o acesso aos traços da
+        CAIDA não foi obtido (Seção~\ref{sec:dados}).
+  \item O experimento E9 (contadores de hardware com um driver mais antigo) era
+        opcional e não foi realizado. As perguntas que ele responderia foram
+        respondidas pelos contadores de software e pelo \emph{benchmark} de
+        leituras aleatórias.
+\end{itemize}

@@ -1,0 +1,24 @@
+ptxas info    : Compiling entry function '_Z21lookup_kernel_compactILj7ELi1EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 30 registers, used 1 barriers, 16 bytes smem, 616 bytes cmem[0], 4 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj7ELi1EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 28 registers, used 0 barriers, 616 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj3ELi2EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 28 registers, used 1 barriers, 616 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj3ELi1EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 30 registers, used 0 barriers, 616 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj1ELi0EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 30 registers, used 0 barriers, 616 bytes cmem[0], 4 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj0ELi0EEvPKjiPj8IpbfView' for 'sm_61'
+ptxas info    : Used 30 registers, used 0 barriers, 616 bytes cmem[0], 4 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z21lookup_kernel_compactILj7ELi1EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 27 registers, used 1 barriers, 1200 bytes smem, 624 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj7ELi1EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 23 registers, used 1 barriers, 1184 bytes smem, 624 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj3ELi2EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 26 registers, used 1 barriers, 1184 bytes smem, 624 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj3ELi1EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 26 registers, used 1 barriers, 1184 bytes smem, 624 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj1ELi0EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 28 registers, used 1 barriers, 1184 bytes smem, 624 bytes cmem[0], 4 bytes cmem[2]
+ptxas info    : Compiling entry function '_Z13lookup_kernelILj0ELi0EEvPKjiPj8IpbfViewPm' for 'sm_61'
+ptxas info    : Used 28 registers, used 1 barriers, 1184 bytes smem, 624 bytes cmem[0], 4 bytes cmem[2]

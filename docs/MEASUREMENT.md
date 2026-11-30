@@ -22,7 +22,7 @@ How every performance claim in the report is backed by data. Read this before wr
 - **Protocol:** 1–3 warm-up runs, then **N = 30** timed repetitions. Report the **median** and the interquartile range (IQR).
 - **Correctness first:** a version is measured only after it matches the CPU reference on 100% of queries.
 - **GPU isolation:** no other GPU work during runs (no `win_profile.sh`, browser video, games). Laptop plugged in.
-- **Workloads:** every row records which one was used: `synthetic` (IPs inside prefixes, `pcap_to_queries.py --synthetic N`), `random` (uniform 32-bit IPs, mostly misses, `--random N`) and, when available, `caida`.
+- **Workloads:** every row records which one was used: `synthetic` (IPs inside prefixes, `pcap_to_queries.py --synthetic N`), `random` (uniform 32-bit IPs, 26.85% without a route, `--random N`). CAIDA traces were never obtained, so these two are the definitive workloads.
 
 ## 3. Experiments
 
@@ -33,7 +33,7 @@ Each experiment writes `results/<experiment>.csv` (schema in §5) and has a plot
 | **E1** | How much faster is CUDA than serial? | version (serial, v1…v5), batch size 10^4–10^7 | time, Mlookups/s, speedup | throughput vs batch size (log x), one line per version |
 | **E2** | Is the kernel bandwidth-bound or latency-bound? | version | bytes per lookup (from the model in §4), effective GB/s | effective GB/s per version vs the **92 GB/s** SAXPY ceiling and the 112 GB/s peak |
 | **E3** | Does it matter whether the filters fit in cache? | bits per item `c` (which sets the primes x, y, z of each filter), so the total size goes from ≪ 1 MiB to ≫ 1 MiB | total filter bytes, Mlookups/s, measured FP rate | throughput vs filter size (log x), vertical line at L2 = 1 MiB. FP rate on a second axis: the speed vs accuracy trade-off |
-| **E4** | How much do warps diverge because of early exits? | workload (synthetic / random / caida), version | `make stats` counters: exit-level histogram, average active lanes per warp at each level | stacked bars of exit levels per workload, and active lanes per level |
+| **E4** | How much do warps diverge because of early exits? | workload (synthetic / random), version | `make stats` counters: exit-level histogram, average active lanes per warp at each level | stacked bars of exit levels per workload, and active lanes per level |
 | **E5** | Which block size is best, and why? | threads per block 64–1024 | Mlookups/s, theoretical occupancy (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`), registers/thread (`-Xptxas -v`) | throughput and occupancy vs block size |
 | **E6** | Where does end-to-end time go? | version (especially v5 with streams), batch size | H2D, kernel, D2H, total (cudaEvent). Cross-check with `METRICS=trace` nvprof | stacked bars per version |
 | **E7** | Is the paper's false-positive claim true? | number of inserted entries, filter dimensions | measured FP rate (filter "yes" not confirmed by the table), theoretical estimate | measured vs theoretical FP rate |
@@ -117,7 +117,7 @@ The stats build with `--gpu` exits with an error unless (1) the kernel output ma
 
 ### Figures
 
-`make plots` regenerates `results/plots/*.pdf` and `.png` from the CSVs (the folder is not versioned). Scripts are in `scripts/plots/`, labels are in Portuguese for the report. Rules they follow: one y-scale per panel (a second measure gets its own panel), the two workloads side by side, colours fixed per version (v1 blue, serial orange, trie aqua).
+`make plots` regenerates `results/plots/*.pdf` and `.png` from the CSVs. It needs only Python, so it also works on a machine without the GPU. Scripts are in `scripts/plots/`, labels are in Portuguese for the report. Rules they follow: one y-scale per panel (a second measure gets its own panel), the two workloads side by side, colours fixed per version (v1 blue, serial orange, trie aqua).
 
 ## 8. Versions, the random-read ceiling and what they taught
 

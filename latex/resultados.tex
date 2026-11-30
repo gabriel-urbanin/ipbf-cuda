@@ -1,0 +1,1432 @@
+\section{Resultados}
+\label{sec:resultados}
+
+Os resultados da v0 (versão serial) vêm primeiro; os da v1 estão na
+Seção~\ref{sec:res-v1}. Todos usam a tabela de 1.160.795 prefixos e lotes de
+10 milhões de consultas. Cada tabela de tempo indica o \emph{commit} do código
+que a produziu. Salvo indicação em contrário, os parâmetros são os
+padrões: 16 bits por item e fator de carga 0,5.
+
+\subsection{Custo da expansão de prefixos}
+\label{sec:res-expansao}
+
+A expansão (decisão D1) transforma os 1.160.795 prefixos em
+\textbf{4.645.551 entradas}, um crescimento de 4,0 vezes
+(Tabela~\ref{tab:expansao}). Antes de resolver as colisões seriam 5.688.683
+entradas; cerca de 1 milhão delas eram repetições geradas por prefixos
+aninhados.
+
+\begin{table}[htbp]
+\centering
+\caption{Resultado da expansão de prefixos.}
+\label{tab:expansao}
+\begin{tabular}{lrlr}
+\toprule
+Comprimento original & Prefixos & Expandido para & Entradas únicas \\
+\midrule
+/8         & 16        & /8  & 16 \\
+/9 a /16   & 18.450    & /16 & 33.937 \\
+/17 a /24  & 1.140.117 & /24 & 4.498.066 \\
+/25 a /32  & 2.212     & /32 & 113.532 \\
+\midrule
+Total      & 1.160.795 &     & 4.645.551 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Quase tudo (97\%) vira /24. Os 2.212 prefixos mais longos que /24 são só
+0,2\% da tabela original, mas geram 113.532 entradas /32, em média 51 cada.
+
+Esse número foi conferido de forma independente: uma contagem feita
+diretamente sobre o RIB, com ferramentas de linha de comando e antes de o
+programa existir, chegou exatamente aos mesmos quatro valores.
+
+A consequência prática é que os filtros e a tabela são dimensionados pelas
+4,6 milhões de entradas, e não pelo número de prefixos. É o preço de adaptar o
+ipBF para LPM com no máximo quatro rodadas por consulta.
+
+\subsection{Filtros}
+\label{sec:res-filtros}
+
+A Tabela~\ref{tab:filtros} mostra o relatório de construção dos oito filtros.
+
+\begin{table}[htbp]
+\centering
+\caption{Os oito filtros com 16 bits por item pedidos. ``Ligados'' é a fração
+de bits em 1, medida e esperada pela Equação~\ref{eq:fill}.}
+\label{tab:filtros}
+\small
+\begin{tabular}{lrcrrrr}
+\toprule
+Filtro & Chaves distintas & $x \times y \times z$ & Bytes & Bits/item &
+  Ligados & Esperado \\
+\midrule
+F1 & 4.645.551 & $103 \times 107 \times 109$ & 9.610.312 & 16,55 & 5,8665\% & 5,8635\% \\
+F2 & 179.037   & $31 \times 37 \times 41$    & 376.216   & 16,81 & 5,7702\% & 5,7751\% \\
+F3 & 54.312    & $23 \times 29 \times 31$    & 165.416   & 24,37 & 4,0239\% & 4,0211\% \\
+F4 & 259       & $3 \times 5 \times 7$       & 840       & 25,95 & 3,7946\% & 3,7808\% \\
+R1 & 4.645.551 & $103 \times 107 \times 109$ & 9.610.312 & 16,55 & 5,8668\% & 5,8635\% \\
+R2 & 4.533.593 & $103 \times 107 \times 109$ & 9.610.312 & 16,96 & 5,7293\% & 5,7263\% \\
+R3 & 61.576    & $23 \times 29 \times 31$    & 165.416   & 21,49 & 4,5476\% & 4,5465\% \\
+R4 & 541       & $5 \times 7 \times 11$      & 3.080     & 45,55 & 2,1672\% & 2,1717\% \\
+\midrule
+Total & & & 29.541.904 & & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O que essa tabela mostra:
+
+\begin{itemize}
+  \item \textbf{Só três filtros são grandes}: F1, R1 e R2, com 9,6 MB cada. Os
+        outros cinco somam 0,7 MB. Isso difere da expectativa inicial do
+        projeto, que tratava F2 como grande. F2 ficou pequeno porque 97\% das
+        entradas são /24, em que o último octeto é zero, e a chave de F2
+        ($o_2\,o_3\,o_4\,L$) passa a ter poucos valores possíveis. Já R2
+        ($o_3\,o_2\,o_1\,L$) contém os três octetos significativos de um /24 e
+        tem quase tantas chaves quanto entradas.
+  \item \textbf{O hash espalha bem os bits.} Em todos os filtros a fração de
+        bits ligados medida coincide com a esperada, com diferença de no
+        máximo 0,014 ponto percentual. A preocupação registrada na decisão D2,
+        de tirar os quatro índices do mesmo hash de 32 bits, não se confirmou
+        como problema.
+  \item \textbf{``Cerca de 16 bits por item'' é aproximado.} Os produtos de
+        primos consecutivos dão saltos, então os filtros grandes ficaram com
+        16,5 a 17,0 bits por item. Os filtros pequenos ficam bem acima do
+        pedido, porque o tamanho mínimo e os saltos entre primos pequenos
+        pesam mais.
+  \item \textbf{Os limites de chaves mudam com o comprimento na chave.} Com o
+        byte de comprimento, F4 pode ter até 259 chaves (encontradas: 259) e R4
+        até 1.024 (encontradas: 541). A documentação inicial falava em 256 e
+        foi corrigida.
+\end{itemize}
+
+No total os filtros ocupam 28,2 MiB, muito acima do 1 MiB de cache L2 da GPU.
+Na versão em CUDA, portanto, quase toda leitura dos três filtros grandes deve
+ir à memória global, o que é o tema do experimento E3.
+
+\subsection{Tabela hash}
+
+Com fator de carga 0,5 a tabela tem 9.291.102 posições de 12 bytes, ou
+106,3 MiB. É a maior estrutura do programa, quase quatro vezes o tamanho de
+todos os filtros somados.
+
+O comportamento medido coincide com a teoria da sondagem linear
+(Tabela~\ref{tab:tabela}). Isso indica que a função de hash distribui as
+chaves pela tabela de maneira uniforme.
+
+\begin{table}[htbp]
+\centering
+\caption{Posições visitadas para encontrar uma chave armazenada na tabela
+hash.}
+\label{tab:tabela}
+\begin{tabular}{rrrrr}
+\toprule
+Fator de carga & Tamanho & Média medida & Média teórica & Máximo medido \\
+\midrule
+0,50 & 106,3 MiB & 1,500 & 1,5  & 47 \\
+0,95 & 56,0 MiB  & 10,40 & 10,5 & 3.811 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O caso com fator de carga 0,95 ilustra a troca entre espaço e tempo: a tabela
+cai para quase a metade do tamanho, mas a busca média fica sete vezes mais
+longa e a pior busca visita milhares de posições.
+
+O gabarito, para comparação, é uma trie com 2.518.125 nós de 12 bytes (cerca
+de 29 MiB).
+
+\subsection{Correção}
+
+A Tabela~\ref{tab:validacao} resume as execuções de validação. Em todas, a
+versão serial do ipBF devolveu o mesmo resultado que o gabarito para todas as
+consultas.
+
+\begin{table}[htbp]
+\centering
+\caption{Execuções de validação contra o gabarito.}
+\label{tab:validacao}
+\begin{tabular}{llrr}
+\toprule
+Carga & Configuração & Consultas & Idênticas \\
+\midrule
+\texttt{synthetic} & padrão & 10.000.000 & 100\% \\
+\texttt{random}    & padrão & 10.000.000 & 100\% \\
+\texttt{synthetic} & identificadores únicos & 10.000.000 & 100\% \\
+\texttt{random}    & identificadores únicos & 10.000.000 & 100\% \\
+\texttt{random}    & 0,5 bit por item (filtros com 1,1 MiB) & 10.000.000 & 100\% \\
+\texttt{synthetic} & 2 bits por item (filtros com 3,5 MiB) & 10.000.000 & 100\% \\
+\texttt{random}    & fator de carga 0,95 & 10.000.000 & 100\% \\
+\texttt{synthetic} & sementes 7 e 99 & 10.000.000 & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Além disso, a trie coincidiu com a força bruta nas 2.000 consultas amostradas
+de cada carga, e o autoteste passou em suas 77.535 verificações.
+
+As execuções com filtros minúsculos merecem um comentário. Com 0,5 bit por
+item os filtros deixam passar grande parte das chaves, e mesmo assim nenhum
+resultado mudou. Isso confirma, na prática, a propriedade que sustenta todo o
+esquema: um falso positivo do filtro custa tempo, mas nunca altera a resposta,
+porque a tabela hash confere cada caso.
+
+\subsection{Onde as consultas param}
+\label{sec:res-contadores}
+
+As Tabelas~\ref{tab:saida-syn} e~\ref{tab:saida-rnd} mostram, para cada rodada,
+em qual filtro a consulta foi rejeitada. A última coluna conta as vezes em que
+os oito filtros responderam ``talvez'' e a tabela foi consultada.
+
+\begin{table}[htbp]
+\centering
+\caption{Carga \texttt{synthetic}: filtro em que cada rodada parou.}
+\label{tab:saida-syn}
+\small
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Rodada & F1 & F2 & F3 & F4 & R1 & R2 & R3 & R4 & Passou \\
+\midrule
+/32 & 9.396.045 & 547.329 & 5.622 & 0 & 29.854 & 1.725 & 103 & 4 & 19.318 \\
+/24 & 114.384   & 0       & 0     & 0 & 6.462  & 406   & 21  & 0 & 9.859.410 \\
+/16 & 101       & 0       & 0     & 0 & 3      & 0     & 0   & 0 & 121.177 \\
+/8  & 0         & 0       & 0     & 0 & 0      & 0     & 0   & 0 & 104 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Carga \texttt{random}: filtro em que cada rodada parou.}
+\label{tab:saida-rnd}
+\small
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Rodada & F1 & F2 & F3 & F4 & R1 & R2 & R3 & R4 & Passou \\
+\midrule
+/32 & 9.413.482 & 548.613 & 5.666 & 0 & 30.079  & 1.776  & 103   & 3  & 278 \\
+/24 & 6.896.228 & 0       & 0     & 0 & 396.883 & 22.851 & 1.065 & 10 & 2.682.688 \\
+/16 & 2.974.592 & 0       & 0     & 0 & 178.930 & 8.735  & 592   & 0  & 4.154.517 \\
+/8  & 2.626.364 & 0       & 0     & 0 & 54.618  & 3.647  & 0     & 0  & 478.220 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Três fatos se destacam.
+
+\textbf{F1 faz quase todo o trabalho.} Na rodada /32, que toda consulta
+executa, F1 rejeita 94\% das chaves logo na primeira leitura (9,4 milhões de 10
+milhões, nas duas cargas). É o que a Equação~\ref{eq:fill} prevê: com 5,87\%
+dos bits ligados, cerca de 6\% das chaves ausentes passam por engano.
+
+\textbf{F2, F3 e F4 não rejeitam nada depois da rodada /32.} As colunas de
+zeros nas rodadas /24, /16 e /8 confirmam o que a
+Tabela~\ref{tab:constantes} antecipava: ali esses filtros recebem chaves
+constantes ou com tão poucos valores possíveis que praticamente todos estão
+presentes. F4 não rejeitou nenhuma chave em nenhuma rodada, porque todos os 256
+valores do último octeto aparecem em alguma entrada /32. Os testes desses
+filtros nessas rodadas são, hoje, custo sem benefício: cada um é uma leitura de
+memória que nunca muda a decisão. Isso sustenta com dados uma otimização
+possível para as versões em GPU, a ser registrada como desvio do artigo.
+
+\textbf{As duas cargas têm perfis muito diferentes.} Na \texttt{synthetic},
+quase toda consulta faz uma leitura na rodada /32 e depois passa pelos oito
+filtros na rodada /24. Na \texttt{random}, as consultas se espalham: muitas
+param em F1 em várias rodadas seguidas. Para a GPU isso importa, porque threads
+do mesmo \emph{warp} que param em pontos diferentes geram divergência. A carga
+\texttt{random} deve ser a mais desfavorável nesse aspecto (experimento E4).
+
+A Tabela~\ref{tab:custo} resume o custo médio por consulta.
+
+\begin{table}[htbp]
+\centering
+\caption{Custo médio por consulta, medido pelos contadores de software.}
+\label{tab:custo}
+\begin{tabular}{lrr}
+\toprule
+Medida & \texttt{synthetic} & \texttt{random} \\
+\midrule
+Palavras de filtro lidas          & 9,08 & 8,51 \\
+Posições da tabela visitadas      & 1,49 & 0,86 \\
+Bytes pedidos à memória (modelo)  & 98,6 & 86,4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O máximo teórico seria de 32 leituras de filtro por consulta (oito filtros em
+quatro rodadas). As saídas antecipadas reduzem isso a cerca de 9. A última
+linha aplica o modelo da Seção~\ref{sec:protocolo}: 8 bytes de entrada e
+saída, mais 8 bytes por palavra de filtro e 12 por posição da tabela.
+
+\subsection{Falsos positivos}
+\label{sec:res-fp}
+
+A Tabela~\ref{tab:fp} traz a taxa de falsos positivos do conjunto dos oito
+filtros.
+
+\begin{table}[htbp]
+\centering
+\caption{Falsos positivos do ipBF com 16 bits por item.}
+\label{tab:fp}
+\begin{tabular}{lrr}
+\toprule
+ & \texttt{synthetic} & \texttt{random} \\
+\midrule
+Vezes em que os oito filtros disseram ``talvez'' & 10.000.009 & 7.315.703 \\
+Confirmadas pela tabela                          & 10.000.000 & 7.315.371 \\
+Falsos positivos                                 & 9          & 332 \\
+Taxa de falsos positivos                         & 0,00009\%  & 0,0045\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A taxa é muito baixa, mas não é zero. O artigo afirma que um falso positivo no
+ipBF é ``impraticável''; o que se mede é que ele é \emph{raro}. E, como já
+dito, nenhum desses casos mudou um resultado.
+
+\subsubsection{De onde vem a filtragem}
+
+Os contadores permitem ver quanto cada filtro contribui. Tome-se a rodada /24
+da carga \texttt{random}. Chegaram a ela 9.999.725 consultas, das quais
+2.682.359 tinham de fato uma entrada /24. As outras 7.317.366 chaves não
+estavam no conjunto, e a Tabela~\ref{tab:funil} mostra o que aconteceu com
+elas.
+
+\begin{table}[htbp]
+\centering
+\caption{Chaves ausentes na rodada /24 da carga \texttt{random}: quantas
+sobram depois de cada filtro.}
+\label{tab:funil}
+\begin{tabular}{lrr}
+\toprule
+Depois de & Chaves ausentes restantes & Fração que passou no filtro \\
+\midrule
+(início)      & 7.317.366 & \\
+F1            & 421.138   & 5,76\% \\
+F2, F3 e F4   & 421.138   & 100\% \\
+R1            & 24.255    & 5,76\% \\
+R2            & 1.404     & 5,79\% \\
+R3            & 339       & 24,1\% \\
+R4            & 329       & 97\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A leitura é clara:
+
+\begin{itemize}
+  \item F1, R1 e R2 deixam passar cada um cerca de 5,8\% das chaves ausentes,
+        valor igual à fração de bits ligados desses filtros. E fazem isso de
+        forma \textbf{independente} um do outro: quem passou por F1 não tem
+        mais chance de passar por R1. Faz sentido, porque as três chaves contêm
+        a entrada inteira, mas são sequências de bytes diferentes e produzem
+        hashes sem relação entre si.
+  \item F2, F3 e F4 não eliminam nenhuma chave.
+  \item R3 ainda elimina três quartos do que sobrou, e R4 quase nada.
+\end{itemize}
+
+Ou seja, nessa rodada os oito filtros equivalem a três filtros bons e um
+parcial. A taxa por chave ausente é $329 / 7.317.366 \approx 4{,}5 \times
+10^{-5}$.
+
+\subsubsection{Comparação com a hipótese de independência}
+
+Se os oito filtros fossem independentes e todas as chaves consultadas fossem
+ausentes em todos eles, a probabilidade de falso positivo seria o produto das
+oito frações de bits ligados da Tabela~\ref{tab:filtros}, cerca de $1{,}7
+\times 10^{-11}$. Esse é o tipo de conta que levaria à conclusão de
+``impraticável''. O valor medido na rodada /24, $4{,}5 \times 10^{-5}$, é mais
+de um milhão de vezes maior.
+
+A diferença não vem de um defeito do hash, que se comporta como esperado em
+cada filtro. Ela vem da estrutura do ipBF: as chaves dos níveis 2 a 4 têm
+poucos valores possíveis e quase todos já estão no conjunto, de modo que esses
+filtros respondem ``talvez'' para chaves que, do ponto de vista deles, estão
+mesmo presentes. Essa é a resposta, por enquanto com um único ponto medido, à
+pergunta do experimento E7.
+
+\subsection{O que o artigo afirma e o que foi medido}
+\label{sec:res-artigo}
+
+O artigo do ipBF não traz nenhum experimento: sua Seção~3 é uma análise
+teórica, sem conjunto de dados, sem tabelas de resultado e sem tempos. Não há,
+portanto, números do artigo para reproduzir. O que se pode comparar são as
+\emph{afirmações} do artigo com as medições deste trabalho
+(Tabela~\ref{tab:artigo}).
+
+\begin{table}[htbp]
+\centering
+\caption{Afirmações do artigo e o que este trabalho mediu.}
+\label{tab:artigo}
+\small
+\begin{tabular}{p{2.3cm}p{5.3cm}p{6.8cm}}
+\toprule
+Tema & Artigo (só argumento) & Medido \\
+\midrule
+Falsos positivos &
+  um falso positivo do ipBF é ``impraticável'', porque os oito filtros teriam
+  de errar ao mesmo tempo &
+  raro, mas real: 9 em 10.000.009 passagens (\texttt{synthetic}) e 332 em
+  7.315.703 (\texttt{random}) \\
+Papel dos oito filtros &
+  oito camadas de filtragem &
+  três filtros fazem o trabalho (F1, R1, R2, cada um deixando passar 5,8\% das
+  chaves ausentes); F2, F3 e F4 não rejeitaram nada nas rodadas /24, /16 e
+  /8 \\
+Desempenho &
+  ``extremamente alto'', a partir de um argumento de complexidade $O(1)$ &
+  cerca de 1,5 milhão de consultas por segundo em uma thread; a trie simples
+  foi de 1,4 a 2,6 vezes mais rápida na mesma CPU \\
+Memória &
+  poucos bits por endereço; a tabela hash não é dimensionada &
+  28 MiB de filtros e 106 MiB de tabela hash com 16 bits por item \\
+Comparação com outras soluções &
+  menos falsos positivos que as soluções contemporâneas, sem números &
+  não verificável \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Duas ressalvas tornam essa comparação menos direta do que parece:
+
+\begin{itemize}
+  \item \textbf{O problema resolvido é outro.} O artigo trata da presença de
+        um endereço exato; os números deste trabalho são de LPM por expansão
+        de prefixos, que acrescenta o byte de comprimento e as quatro rodadas.
+        Os filtros pequenos seriam degenerados também na versão do artigo (F4
+        só tem 256 chaves possíveis nos dois casos), mas as taxas exatas são
+        específicas desta adaptação.
+  \item \textbf{$O(1)$ não é uma medida de tempo.} O argumento do artigo conta
+        operações e conclui que o custo é constante. Ele não considera que
+        cada teste de filtro é um acesso a uma posição imprevisível de uma
+        estrutura maior que a cache, que é o que domina o tempo na prática.
+\end{itemize}
+
+Em resumo, este trabalho fornece a avaliação experimental que falta ao artigo,
+e as medições contrariam duas de suas afirmações: falsos positivos não são
+impraticáveis, e complexidade constante não se traduziu em velocidade maior que
+a de uma trie simples em CPU.
+
+\subsection{Tempo da versão serial}
+\label{sec:res-tempo}
+
+A Tabela~\ref{tab:tempo} traz a base de comparação serial, medida com o
+protocolo completo.
+
+\begin{table}[htbp]
+\centering
+\caption{Versão serial, 10 milhões de consultas, 30 repetições após 3
+aquecimentos. Tempos em milissegundos.}
+\label{tab:tempo}
+\begin{tabular}{lrrrrrr}
+\toprule
+Carga & Mediana & IQR & Mínimo & Máximo & Mlookups/s & ns por consulta \\
+\midrule
+\texttt{synthetic} & 6.775 & 657 & 5.631 & 7.240 & 1,48 & 678 \\
+\texttt{random}    & 6.338 & 961 & 5.279 & 8.260 & 1,58 & 634 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A versão serial processa cerca de \textbf{1,5 milhão de consultas por
+segundo}, ou 0,65 microssegundo por consulta. Como cada consulta faz em torno
+de dez leituras em posições imprevisíveis de estruturas que não cabem na cache
+do processador (Tabela~\ref{tab:custo}), esse tempo é compatível com um
+programa dominado por faltas de cache, mas essa explicação ainda não foi
+verificada por medição.
+
+\subsubsection{Variação das medições}
+
+O IQR é alto: 10\% da mediana na carga \texttt{synthetic} e 15\% na
+\texttt{random}. Olhando as 30 repetições em ordem, o tempo não varia ao acaso.
+Na carga \texttt{synthetic} ele alterna entre dois patamares, um em torno de
+6,8 s e outro em torno de 5,65 s, em ciclos de aproximadamente 50 segundos, e
+isso com a máquina sem outros programas em uso. Como dentro de uma mesma
+execução a memória e os dados são sempre os mesmos, a causa mais provável está
+fora do programa: o gerenciamento de energia e de temperatura do notebook, que
+muda a frequência do processador. Essa hipótese não foi testada.
+
+Há ainda variação entre sessões. Uma medição preliminar da carga
+\texttt{synthetic}, feita no mesmo dia antes do registro oficial e com a
+máquina em uso, teve mediana de 4,8 s, mais rápida que a medição com a máquina
+ociosa. Essa medição não está nos arquivos de resultado e é citada apenas como
+indício de que o estado da máquina pesa mais que a carga de outros programas.
+
+Duas consequências para o restante do trabalho:
+
+\begin{itemize}
+  \item o \emph{speedup} de cada versão em GPU deve ser calculado contra uma
+        base serial medida \textbf{na mesma sessão}, e não contra um número
+        fixo;
+  \item diferenças de desempenho menores que essa variação, da ordem de
+        10\% a 20\%, não podem ser atribuídas a uma otimização sem mais
+        repetições.
+\end{itemize}
+
+\subsection{Comparação com a trie do gabarito}
+\label{sec:res-trie}
+
+O gabarito existe para conferir resultados, mas ele também é um algoritmo de
+LPM em CPU, e vale saber como o ipBF serial se compara a ele. A trie foi medida
+com o mesmo protocolo (opção \opt{time-truth}), e o ipBF serial foi medido de
+novo logo em seguida, na mesma sessão, para que os dois números sejam
+comparáveis (Tabela~\ref{tab:trie}). As 120 repetições estão em
+\cod{results/e1.csv}, associadas ao \emph{commit} \cod{c687d14}.
+
+\begin{table}[htbp]
+\centering
+\caption{Trie do gabarito e ipBF serial na mesma sessão: 10 milhões de
+consultas, 30 repetições após 3 aquecimentos. Tempos em milissegundos.}
+\label{tab:trie}
+\begin{tabular}{llrrrr}
+\toprule
+Carga & Versão & Mediana & IQR & Mlookups/s & ns por consulta \\
+\midrule
+\texttt{synthetic} & trie        & 5.034 & 839 & 1,99 & 503 \\
+\texttt{synthetic} & ipBF serial & 7.065 & 759 & 1,42 & 706 \\
+\texttt{random}    & trie        & 2.607 & 124 & 3,84 & 261 \\
+\texttt{random}    & ipBF serial & 6.756 & 747 & 1,48 & 676 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Na CPU, a trie é mais rápida que o ipBF serial}: 1,4 vez na carga
+\texttt{synthetic} e 2,6 vezes na \texttt{random}. A diferença entre as cargas
+é grande demais para ser ruído de medição, mas a diferença de 1,4 vez na
+\texttt{synthetic} está perto da variação observada entre sessões e deve ser
+lida com cautela.
+
+\subsubsection{Por que o ipBF serial foi mais lento}
+\label{sec:res-porque}
+
+As explicações abaixo são \textbf{hipóteses}. Elas se apoiam em contagens
+medidas (Tabela~\ref{tab:porque}), mas o peso de cada uma no tempo total ainda
+não foi isolado por experimento.
+
+\begin{table}[htbp]
+\centering
+\caption{Trabalho por consulta e memória percorrida. Os valores do ipBF vêm
+dos contadores de software, na carga \texttt{synthetic}.}
+\label{tab:porque}
+\begin{tabular}{lrr}
+\toprule
+ & ipBF serial & Trie \\
+\midrule
+Cálculos de hash por consulta            & cerca de 10 & 0 \\
+Restos de divisão por consulta           & cerca de 28 & 0 \\
+Leituras em posição imprevisível         & cerca de 10,6 & até 32 nós \\
+Memória total das estruturas             & 134 MiB & 29 MiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{O ipBF faz contas que a trie não faz.} Cada filtro testado
+        exige um hash e três restos de divisão, com divisores que só são
+        conhecidos em tempo de execução, e a tabela exige mais um hash e um
+        resto. Com 9,08 filtros testados por consulta, são cerca de 10 hashes
+        e 28 divisões. A divisão inteira é uma das operações mais lentas do
+        processador, da ordem de algumas dezenas de ciclos cada. A trie só lê
+        um nó e segue um índice.
+
+  \item \textbf{As leituras do ipBF caem quase todas fora da cache.} São 9,08
+        palavras de filtro e 1,49 posição da tabela por consulta, em
+        estruturas que somam 134 MiB, contra 9 MiB de cache L3 do processador.
+        Como as posições vêm de um hash, não há nenhuma proximidade entre uma
+        leitura e a seguinte.
+
+  \item \textbf{A trie percorre mais nós, mas muitos deles estão na cache.}
+        Uma consulta pode visitar até 32 nós, mais do que as leituras do ipBF.
+        Só que os primeiros níveis da árvore são poucos nós, visitados por
+        todas as consultas, e ficam na cache; apenas os níveis mais fundos
+        custam um acesso à memória principal. A trie inteira ocupa 29 MiB.
+
+  \item \textbf{A trie desiste cedo; o ipBF, não.} Isso explica a diferença
+        entre as cargas. Quando não há rota, ou a rota é um prefixo curto, a
+        trie para depois de poucos níveis. O ipBF, no mesmo caso, precisa
+        falhar na rodada /32, depois na /24, e assim por diante, lendo um
+        filtro grande em cada uma. Na carga \texttt{random}, em que 73\% das
+        consultas terminam em /16, /8 ou sem rota, a trie ficou 2,6 vezes mais
+        rápida; na \texttt{synthetic}, em que 99\% terminam em /24, só 1,4.
+        Coerente com isso, o tempo do ipBF quase não muda entre as cargas
+        (7,1 s e 6,8 s), enquanto o da trie cai pela metade (5,0 s e 2,6 s).
+
+  \item \textbf{O filtro não tem o que economizar.} A justificativa de um
+        Bloom filter é evitar um acesso caro. Aqui o acesso evitado é uma
+        busca na tabela hash, que custa em média 1,5 leitura. Para evitá-la, o
+        ipBF gasta cerca de 9 leituras de filtro. O filtro compensa quando a
+        estrutura exata é muito mais cara que ele, por exemplo quando está em
+        memória externa lenta, que é o cenário imaginado pelo artigo; numa CPU
+        em que filtros e tabela estão na mesma memória, ele não se paga.
+\end{enumerate}
+
+\subsubsection{O que já foi verificado}
+
+A campanha de medição da v1 (Seção~\ref{sec:res-medicoes}) testou parte dessas
+hipóteses na CPU:
+
+\begin{itemize}
+  \item \textbf{Hipóteses 1 e 2, confirmadas, com pesos diferentes.} Com
+        filtros e tabela pequenos o bastante para caber na cache, uma leitura
+        custa 12,7 ns; no tamanho real, de 65 a 73 ns
+        (Tabela~\ref{tab:e3b}). As contas respondem por cerca de 20\% do tempo
+        e a espera por memória por cerca de 80\%.
+  \item \textbf{Hipótese 5, confirmada para a carga \texttt{synthetic}.} Com
+        filtros que praticamente não filtram (1/16 de bit por item), a versão
+        serial leva 587 ns por consulta, menos que os 632 ns do padrão. Nessa
+        carga os filtros não se pagam. Na carga \texttt{random} eles se pagam:
+        893 ns sem filtragem útil contra 654 ns com o padrão.
+  \item \pendente{hipóteses 3 e 4: contar os nós visitados pela trie em cada
+        carga.}
+\end{itemize}
+
+\subsubsection{O que isso significa para o projeto}
+
+O objetivo do trabalho é comparar o ipBF serial com o ipBF em CUDA, e para
+isso a v0 cumpre seu papel. Mas a comparação mostra que o ipBF não é, em CPU, a
+melhor forma de fazer LPM. Duas características dele são, em princípio, mais
+favoráveis na GPU do que na CPU: as consultas são independentes e cada uma faz
+poucos acessos, todos de leitura. A trie, percorrida por índices nó a nó, é um
+padrão de acesso que costuma ser desfavorável na GPU. Se o ipBF em CUDA supera
+também a trie em CPU é uma pergunta que o experimento E1 passa a ter de
+responder.
+
+\subsection{v1: o kernel ingênuo}
+\label{sec:res-v1}
+
+\subsubsection{Correção}
+
+O kernel devolveu o mesmo resultado que o gabarito em todas as execuções da
+Tabela~\ref{tab:v1-validacao}. O \cod{compute-sanitizer} não apontou erros.
+
+\begin{table}[htbp]
+\centering
+\caption{Validação da v1 contra o gabarito.}
+\label{tab:v1-validacao}
+\begin{tabular}{llrr}
+\toprule
+Carga & Configuração & Consultas & Idênticas \\
+\midrule
+\texttt{synthetic} & padrão (256 threads por bloco) & 10.000.000 & 100\% \\
+\texttt{random}    & padrão & 10.000.000 & 100\% \\
+\texttt{synthetic} & identificadores únicos & 10.000.000 & 100\% \\
+\texttt{random}    & identificadores únicos & 10.000.000 & 100\% \\
+\texttt{random}    & 0,5 bit por item & 10.000.000 & 100\% \\
+\texttt{synthetic} & fator de carga 0,95 & 10.000.000 & 100\% \\
+\texttt{random}    & sementes 7 e 99, 64 threads por bloco & 10.000.000 & 100\% \\
+\texttt{synthetic} & 1.024 threads por bloco & 10.000.000 & 100\% \\
+\texttt{random}    & lotes de 1, 255, 257 e 10.000 & & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Tempo e \emph{speedup}}
+
+A Tabela~\ref{tab:v1-tempo} traz as três versões medidas na mesma sessão
+(\emph{commit} \cod{3d6bf1b}).
+
+\begin{table}[htbp]
+\centering
+\caption{Serial, trie e v1 na mesma sessão: 10 milhões de consultas, 30
+repetições após 3 aquecimentos. Mediana e IQR em milissegundos; a vazão é de
+ponta a ponta.}
+\label{tab:v1-tempo}
+\begin{tabular}{llrrr}
+\toprule
+Carga & Versão & Mediana & IQR & Mlookups/s \\
+\midrule
+\texttt{synthetic} & ipBF serial        & 7.201 & 1.006 & 1,39 \\
+\texttt{synthetic} & trie               & 5.257 & 883   & 1,90 \\
+\texttt{synthetic} & v1, ponta a ponta  & 114,7 & 2,4   & 87,2 \\
+\texttt{synthetic} & v1, só o kernel    & 86,2  & 0,5   & 116,1 \\
+\midrule
+\texttt{random}    & ipBF serial        & 4.654 & 28    & 2,15 \\
+\texttt{random}    & trie               & 1.411 & 28    & 7,09 \\
+\texttt{random}    & v1, ponta a ponta  & 99,9  & 2,6   & 100,1 \\
+\texttt{random}    & v1, só o kernel    & 73,5  & 0,6   & 136,1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{\emph{Speedup} da v1, calculado com as medianas da
+Tabela~\ref{tab:v1-tempo}.}
+\label{tab:v1-speedup}
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{Ponta a ponta} & \multicolumn{2}{c}{Só o kernel} \\
+Carga & sobre a serial & sobre a trie & sobre a serial & sobre a trie \\
+\midrule
+\texttt{synthetic} & 62,8 & 45,8 & 83,6 & 61,0 \\
+\texttt{random}    & 46,6 & 14,1 & 63,3 & 19,2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{A v1, sem nenhuma otimização, é de 47 a 63 vezes mais rápida
+        que a versão serial}, já contando as cópias de dados.
+  \item \textbf{Ela supera também a trie}, por 14 a 46 vezes. A pergunta
+        deixada pela Seção~\ref{sec:res-trie} tem resposta: o ipBF perde para
+        a trie na CPU, mas ganha dela com folga na GPU.
+  \item \textbf{O kernel é muito estável}: IQR de 0,5 a 0,6 ms em 70 a 90 ms,
+        menos de 1\%. A instabilidade observada na CPU não aparece na GPU.
+\end{itemize}
+
+\textbf{Cuidado ao comparar os dois \emph{speedups}.} A diferença entre 63 e
+47 vezes vem em boa parte da CPU, e não da GPU. Nesta sessão a versão serial
+rodou a carga \texttt{synthetic} no patamar lento da máquina (mediana de 7,2 s,
+IQR de 1,0 s) e a \texttt{random} no patamar rápido (4,65 s, IQR de 0,03 s).
+Na sessão anterior (Tabela~\ref{tab:trie}), a mesma carga \texttt{random}
+levou 6,8 s. O tempo da v1, ao contrário, quase não mudou. Por isso o
+\emph{speedup} deve ser lido como uma faixa, e não como um número exato.
+
+\subsubsection{Para onde vai o tempo (E6)}
+
+\begin{table}[htbp]
+\centering
+\caption{Divisão do tempo de ponta a ponta da v1 (medianas, em ms).}
+\label{tab:v1-etapas}
+\begin{tabular}{lrrrrr}
+\toprule
+Carga & H2D & Kernel & D2H & Total & Cópias no total \\
+\midrule
+\texttt{synthetic} & 11,5 & 86,2 & 16,8 & 114,7 & 25\% \\
+\texttt{random}    & 9,1  & 73,5 & 17,0 & 99,9  & 26\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O kernel responde por três quartos do tempo e as cópias por um quarto. Cada
+cópia move 40 MB e leva de 9 a 17 ms, o que dá de 2,4 a 4,4 GB/s, um ritmo
+típico de memória paginável. Enquanto o kernel dominar, é nele que vale a pena
+trabalhar (v2 a v4); as cópias são o alvo da v5.
+
+\textbf{Conferência independente.} Sob o \cod{nvprof} no Windows, o kernel
+levou em média 77,32 ms em 12 execuções (mínimo 77,21, máximo 77,46), e os
+eventos CUDA, na mesma execução, deram mediana de 77,43 ms. As duas medidas
+diferem em 0,1\%, o que valida a instrumentação por eventos. O valor é menor
+que os 86,2 ms medidos no WSL; são ambientes diferentes, e a causa dessa
+diferença não foi investigada.
+
+\subsubsection{Largura de banda efetiva (E2, estimativa)}
+
+\begin{table}[htbp]
+\centering
+\caption{Largura de banda efetiva estimada do kernel da v1. O teto medido da
+placa é de 92 GB/s.}
+\label{tab:v1-banda}
+\begin{tabular}{lrrrr}
+\toprule
+Carga & Bytes pedidos & GB/s & Bytes em setores & GB/s em setores \\
+      & por consulta  &      & por consulta     &                 \\
+\midrule
+\texttt{synthetic} & 98,6 & 11,4 & 346 & 40,2 \\
+\texttt{random}    & 86,4 & 11,8 & 308 & 41,9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A primeira estimativa conta só os bytes que o programa pede. A segunda supõe
+que cada leitura aleatória, de filtro ou de tabela, traz um setor inteiro de
+32 bytes da memória da placa. Nas duas contas a v1 fica bem abaixo do teto de
+92 GB/s: 12\% na primeira e cerca de 45\% na segunda.
+
+A leitura provisória é que \textbf{a v1 não é limitada por largura de banda}.
+O mais provável é que seja limitada por latência: cada thread só sabe qual é a
+próxima leitura depois que a anterior chega. Isso ainda é uma estimativa,
+porque as contagens vêm da versão serial e porque a suposição de um setor por
+leitura não foi verificada.
+
+\textbf{Essa leitura foi revista.} A comparação com os 92 GB/s usa o teto
+errado: aquele valor vale para acesso sequencial, e o kernel faz leituras em
+posições aleatórias. Comparado com o teto correto, medido depois, o kernel está
+perto do limite da memória (Seção~\ref{sec:res-teto}).
+
+\subsubsection{Diferença entre as cargas}
+
+O kernel foi mais rápido na carga \texttt{random} (73,5 ms) do que na
+\texttt{synthetic} (86,2 ms). Isso contraria a expectativa registrada na
+Seção~\ref{sec:res-contadores}, de que a \texttt{random} seria a mais
+desfavorável por causa da divergência. Uma explicação possível é que ela faz
+menos leituras por consulta (Tabela~\ref{tab:custo}: 8,51 palavras de filtro e
+0,86 posição de tabela, contra 9,08 e 1,49), e que isso pesa mais que a
+divergência. A razão entre os tempos de kernel (0,85) fica próxima da razão
+entre os totais de leituras (0,89). Separar os dois efeitos é o papel do
+experimento E4.
+
+\subsection{Medições da v1}
+\label{sec:res-medicoes}
+
+Esta seção traz os resultados da campanha descrita na
+Seção~\ref{sec:campanha} (\emph{commit} \cod{8bea9ef}). O E1 e o E6 foram
+repetidos na campanha final (\emph{commit} \cod{5b5ac93}), para incluir a
+versão v5a na mesma sessão, e são esses os números mostrados. O objetivo é saber
+para onde vai o tempo do kernel, para decidir quais otimizações valem a pena.
+
+\subsubsection{Tamanho do lote (E1)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e1_vazao.pdf}
+\caption{Vazão em função do tamanho do lote. As faixas mostram o intervalo interquartil.}
+\label{fig:e1-vazao}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e1_speedup.pdf}
+\caption{\emph{Speedup} de ponta a ponta da v1 sobre o ipBF serial e sobre a trie.}
+\label{fig:e1-speedup}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Tempo mediano (ms) e \emph{speedup} de ponta a ponta sobre o ipBF
+serial, por tamanho de lote, para a v1 e para a versão final (v5a).}
+\label{tab:e1}
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & & & & \multicolumn{2}{c}{v1} & \multicolumn{2}{c}{v5a} \\
+Carga & Lote & Serial & Trie & Tempo & \emph{Speedup} & Tempo & \emph{Speedup} \\
+\midrule
+\texttt{synthetic} & $10^4$ & 3,34  & 2,01  & 0,31  & 10,7 & 0,41  & 8,1 \\
+\texttt{synthetic} & $10^5$ & 50,6  & 31,1  & 1,25  & 40,4 & 1,24  & 40,8 \\
+\texttt{synthetic} & $10^6$ & 511,0 & 317,9 & 10,53 & 48,5 & 9,05  & 56,4 \\
+\texttt{synthetic} & $10^7$ & 5.096 & 3.193 & 99,96 & 51,0 & 82,92 & 61,5 \\
+\midrule
+\texttt{random}    & $10^4$ & 3,03  & 1,13  & 0,37  & 8,3  & 0,50  & 6,1 \\
+\texttt{random}    & $10^5$ & 47,9  & 14,3  & 1,32  & 36,3 & 1,21  & 39,7 \\
+\texttt{random}    & $10^6$ & 459,9 & 144,8 & 9,44  & 48,7 & 8,05  & 57,1 \\
+\texttt{random}    & $10^7$ & 4.810 & 1.449 & 88,83 & 54,1 & 73,76 & 65,2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{As versões em CPU têm vazão constante.} O ipBF serial fica
+        entre 1,9 e 2,1 milhões de consultas por segundo em quase todos os
+        tamanhos de lote, e a trie entre 3,0 e 3,2 milhões na carga
+        \texttt{synthetic} e perto de 7 milhões na \texttt{random}. (Nesta
+        sessão a CPU estava no patamar rápido discutido na
+        Seção~\ref{sec:res-tempo}.)
+  \item \textbf{O kernel também.} Considerado isoladamente, ele processa de
+        105 a 150 milhões de consultas por segundo com qualquer lote.
+  \item \textbf{A vazão de ponta a ponta da GPU cresce com o lote}, de cerca de
+        30 milhões de consultas por segundo com $10^4$ consultas para 100 a 113
+        milhões com $10^7$ na v1. O \emph{speedup} acompanha: de 8 a 11 vezes
+        para 51 a 54 vezes.
+  \item Mesmo no menor lote a GPU supera a versão serial e a trie.
+  \item \textbf{A v5a só compensa a partir de $10^5$ consultas.} Em lotes
+        menores ela é um pouco mais lenta que a v1: a cópia a partir de memória
+        fixada tem um custo fixo maior, que só é diluído em lotes grandes.
+\end{itemize}
+
+\subsubsection{Para onde vai o tempo de ponta a ponta (E6)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e6_etapas.pdf}
+\caption{Divisão do tempo de ponta a ponta da v1. ``Chamadas e espera'' é o tempo total menos as três etapas medidas.}
+\label{fig:e6}
+\end{figure}
+
+A Figura~\ref{fig:e6} explica o crescimento da vazão. Usar a GPU tem um custo
+fixo de alguns décimos de milissegundo, para iniciar as cópias e o kernel e
+esperar por eles. Com $10^4$ consultas, o kernel responde por apenas um quarto
+do tempo e esse custo fixo por 33\% a 41\%. Com $10^7$ consultas, o kernel
+responde por cerca de 75\% e as duas cópias por cerca de 25\%. Para lotes
+grandes, portanto, as cópias são a segunda maior parcela, e são o alvo da v5.
+
+\subsubsection{Tamanho do bloco e ocupação (E5)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{../results/plots/e5_bloco.pdf}
+\caption{Tempo do kernel em função do número de threads por bloco.}
+\label{fig:e5}
+\end{figure}
+
+O tamanho do bloco \textbf{não tem efeito mensurável}: de 64 a 1.024 threads
+por bloco, o kernel leva de 86,3 a 87,6 ms na carga \texttt{synthetic} e de
+70,4 a 74,6 ms na \texttt{random}.
+
+A explicação está na ocupação. Cada multiprocessador da placa comporta 2.048
+threads. O kernel usa 28 registradores por thread e nenhuma memória
+compartilhada, e a ocupação teórica calculada pela biblioteca do CUDA é de
+\textbf{100\% para todos os tamanhos de bloco}: 32 blocos de 64 threads, ou 2
+blocos de 1.024. Não há ocupação a ganhar ajustando o bloco.
+
+Consequência para o plano: a etapa v4 (ajuste de bloco e ocupação) não tem
+ganho a oferecer sobre a v1. Ela só voltará a fazer sentido se uma versão
+futura passar a usar muito mais registradores ou memória compartilhada.
+
+\subsubsection{Divergência (E4)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e4_threads_ativas.pdf}
+\caption{Número médio de threads ativas por \emph{warp} em cada etapa da consulta.}
+\label{fig:e4-threads}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e4_saidas.pdf}
+\caption{Em que filtro cada rodada parou. Barras menores nas rodadas seguintes indicam que parte das consultas já tinha terminado.}
+\label{fig:e4-saidas}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Na carga \texttt{synthetic} há pouca divergência na rodada que
+        importa.} Na rodada /24, onde 98,6\% das consultas terminam, os
+        \emph{warps} têm em média 31,6 threads ativas. A média geral é de 22,3
+        threads (70\%).
+  \item \textbf{Na carga \texttt{random} a divergência é forte.} Depois do
+        primeiro filtro de cada rodada sobram de 10 a 14 threads por
+        \emph{warp}, e a média geral é de 10,7 threads (33\%). Dois terços da
+        capacidade de cada \emph{warp} ficam ociosos.
+  \item \textbf{A rodada /32 é cara nas duas cargas.} F1 rejeita 94\% das
+        consultas, e sobram em média 2,2 threads por \emph{warp} para F2. Mas
+        86\% dos \emph{warps} ainda têm ao menos uma thread nessa etapa, e o
+        \emph{warp} inteiro a executa por causa dessas poucas threads.
+\end{itemize}
+
+\subsubsection{Tamanho dos filtros (E3)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e3_filtros.pdf}
+\caption{Tempo do kernel, tempo serial por consulta e taxa de falsos positivos em função do tamanho total dos filtros.}
+\label{fig:e3}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Efeito dos bits por item ($c$). Tempo do kernel da v1 em ms; taxa de
+falsos positivos (FP) do conjunto dos filtros.}
+\label{tab:e3}
+\begin{tabular}{rrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+$c$ & Filtros (MiB) & Kernel & FP & Kernel & FP \\
+\midrule
+1/16 & 0,18  & 41,7 & 38,5\%  & 56,8 & 61,9\% \\
+1/8  & 0,30  & 39,3 & 35,8\%  & 59,2 & 59,6\% \\
+1/2  & 1,11  & 55,3 & 10,8\%  & 59,9 & 31,5\% \\
+2    & 3,46  & 65,0 & 0,37\%  & 61,0 & 2,9\% \\
+8    & 13,8  & 81,3 & 0,00\%  & 71,7 & 0,04\% \\
+16   & 28,2  & 86,9 & 0,00\%  & 74,5 & 0,00\% \\
+64   & 110,2 & 94,5 & 0,00\%  & 76,0 & 0,00\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O resultado mais importante da campanha está aqui: \textbf{na GPU, filtros
+menores são mais rápidos, mesmo errando muito mais}. Na carga
+\texttt{synthetic}, o kernel cai de 86,9 ms com o padrão de 16 bits por item
+para 39,3 ms com 1/8 de bit, com 36\% de falsos positivos. Na \texttt{random} a
+queda é menor, de 74,5 para 56,8 ms.
+
+A explicação está no que cada erro custa. Um falso positivo custa uma busca
+malsucedida na tabela, cerca de 2,5 leituras. Um filtro preciso exige ler três
+filtros de 9,6 MB (F1, R1 e R2), que nunca estão na cache. Na carga
+\texttt{synthetic}, uma consulta típica com filtros precisos lê F1 na rodada
+/32, depois F1, R1 e R2 na /24, e em seguida a tabela: cerca de 5,5 leituras
+fora da cache. Com filtros que não filtram nada, ela visita a tabela nas duas
+rodadas e faz cerca de 3. O filtro, do jeito que está dimensionado, aumenta o
+número de leituras caras em vez de diminuir.
+
+Isso confirma na GPU a hipótese 5 da Seção~\ref{sec:res-porque}: o ipBF gasta
+mais para evitar a tabela do que a tabela custa.
+
+Na CPU o comportamento é outro. O melhor ponto é $c = 2$, com os filtros em
+3,5 MiB, dentro da cache L3: 468 ns por consulta na carga \texttt{synthetic},
+contra 632 ns com o padrão. Com filtros menores que isso o tempo volta a subir
+na carga \texttt{random}, em que os filtros de fato evitam muitas buscas.
+
+\textbf{Consequência prática.} O valor de $c$ deixa de ser um número fixo e
+passa a ser uma escolha a justificar com dados. Com $c = 2$, por exemplo, o
+kernel fica 25\% mais rápido na carga \texttt{synthetic} e 18\% na
+\texttt{random}, com 0,4\% e 2,9\% de falsos positivos, sem nenhuma mudança de
+código.
+
+\subsubsection{Separando memória de contas (E3b)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e3b_memoria.pdf}
+\caption{Custo de uma etapa executada por um \emph{warp} (GPU) e de uma leitura (CPU) quando filtros e tabela encolhem juntos.}
+\label{fig:e3b}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Varredura do tamanho da tabela de rotas, com 16 bits por item. ``ns
+por etapa'' é o tempo do kernel dividido pelo número de etapas executadas por
+\emph{warps}.}
+\label{tab:e3b}
+\begin{tabular}{rrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{GPU: ns por etapa} & \multicolumn{2}{c}{CPU: ns por leitura} \\
+Entradas & Memória (MiB) & \texttt{synthetic} & \texttt{random} & \texttt{synthetic} & \texttt{random} \\
+\midrule
+5.363     & 0,20  & 5,5  & 5,6 & 12,7 & 12,7 \\
+23.392    & 0,79  & 5,1  & 5,2 & 14,4 & 14,1 \\
+89.460    & 2,95  & 4,9  & 5,0 & 17,1 & 17,6 \\
+356.398   & 10,8  & 5,0  & 5,0 & 31,2 & 26,1 \\
+1.378.981 & 39,9  & 7,1  & 5,8 & 56,7 & 52,2 \\
+4.645.551 & 134,5 & 19,3 & 8,3 & 64,7 & 73,4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Na GPU existe um piso de cerca de 5 ns por etapa de \emph{warp}.}
+Enquanto a estrutura tem até uns 10 MiB, o custo de um \emph{warp} executar um
+teste de filtro fica entre 4,9 e 5,6 ns, nas duas cargas e com níveis de
+divergência bem diferentes (de 27\% a 52\% de threads ativas). Esse piso é o
+custo das contas: um hash, três restos de divisão e um desvio, pagos pelo
+\emph{warp} inteiro, não importa quantas de suas threads estão ativas.
+
+No tamanho real o custo sobe para 8,3 ns na carga \texttt{random} e 19,3 ns na
+\texttt{synthetic}. Uma segunda observação é que o custo por etapa \textbf{não}
+sobe quando a estrutura ultrapassa 1 MiB, o tamanho da cache L2: ele só sobe
+acima de algumas dezenas de MiB.
+
+\textbf{Uma leitura inicial destes dados, que se mostrou errada.} A primeira
+interpretação foi tratar o tempo do kernel como a soma de duas parcelas: as
+contas (5,2 ns por etapa executada) e a memória (o excedente). Essa conta dava
+27\% de contas e 73\% de memória na carga \texttt{synthetic}, e 63\% e 37\% na
+\texttt{random}, e levou à previsão de que baratear as contas e executar menos
+etapas traria o maior ganho na carga \texttt{random}. As versões v3b e v3c
+fizeram exatamente isso e o tempo no tamanho real não mudou
+(Seção~\ref{sec:res-versoes}). As parcelas não se somam: enquanto umas threads
+esperam a memória, outras fazem contas, e no tamanho real o que determina o
+tempo é a espera por memória. A divisão em porcentagens foi abandonada.
+
+\textbf{Na CPU a memória domina.} Com tudo na cache, uma leitura custa 12,7 ns,
+que é essencialmente o custo do hash e das divisões. No tamanho real custa de
+65 a 73 ns. Cerca de 80\% do tempo da versão serial é espera por memória, e
+cerca de 20\% são contas. Isso responde às hipóteses 1 e 2 da
+Seção~\ref{sec:res-porque}: as duas são reais, mas a memória pesa quatro vezes
+mais.
+
+\subsubsection{Falsos positivos em função do tamanho (E7)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e7_falsos_positivos.pdf}
+\caption{Probabilidade de uma chave ausente passar pelos oito filtros na rodada /24: medida e duas estimativas. Pontos com zero ocorrências não aparecem na escala logarítmica.}
+\label{fig:e7}
+\end{figure}
+
+A Figura~\ref{fig:e7} estende para 11 tamanhos de filtro a análise da
+Seção~\ref{sec:res-fp}. A probabilidade medida acompanha, em toda a faixa, a
+estimativa que considera \textbf{apenas F1, R1 e R2} como filtros
+independentes, ficando um pouco abaixo dela porque R3 ainda elimina parte das
+chaves. A estimativa com oito filtros independentes erra por várias ordens de
+grandeza, e o erro cresce com o tamanho dos filtros. A conclusão de que o ipBF
+filtra, na prática, como três filtros vale para todos os tamanhos testados.
+
+\subsubsection{Largura de banda (E2)}
+
+Com as contagens vindas do kernel instrumentado, o kernel pede de 11 a 12 GB/s
+de dados, e de 40 a 42 GB/s se cada leitura trouxer um setor inteiro de 32
+bytes. Os dois valores ficam abaixo dos 92 GB/s medidos com o SAXPY, e a
+primeira conclusão foi que a v1 não era limitada pela memória.
+
+Essa conclusão estava errada porque a referência estava errada. O SAXPY mede o
+teto para acesso \emph{sequencial}; o kernel lê em posições determinadas por um
+hash. O teto que se aplica a ele é o de leituras aleatórias, medido depois, e
+contra esse teto a v1 está entre 82\% e 93\% do limite. A análise completa está
+na Seção~\ref{sec:res-teto}.
+
+\subsubsection{O que as medições da v1 sugeriam}
+\label{sec:res-recomendacoes}
+
+A Tabela~\ref{tab:prioridades} registra o que se concluiu das medições da v1
+antes de implementar as otimizações, e o que aconteceu com cada previsão. As
+duas primeiras linhas não estavam no plano original e vieram das medições.
+
+\begin{table}[htbp]
+\centering
+\caption{Previsões feitas a partir das medições da v1 e o que as versões
+seguintes mostraram.}
+\label{tab:prioridades}
+\small
+\begin{tabular}{p{3.4cm}p{5.4cm}p{5.4cm}}
+\toprule
+Ideia & O que os dados da v1 indicavam & O que aconteceu \\
+\midrule
+Escolher $c$ menor &
+  com $c = 2$ o kernel fica 18\% a 25\% mais rápido; com $c \le 1/8$, até 2,2
+  vezes na carga \texttt{synthetic} &
+  não foi alterado por decisão do autor (D10); continua sendo o maior ganho
+  disponível no kernel \\
+Executar menos etapas (v3) &
+  parecia o maior ganho na carga \texttt{random} &
+  a compactação cortou as etapas em 58\% e o tempo não caiu \\
+Contas mais baratas (v3) &
+  o custo por etapa com tudo na cache é feito de um hash e três restos &
+  o resto sem divisão dobrou a velocidade com tabela pequena e não mudou nada
+  no tamanho real \\
+Menos leituras fora da cache (v2, v3) &
+  as leituras caras são F1, R1, R2 e a tabela &
+  \cod{__ldg} e memória constante não mudam essas leituras e não tiveram
+  efeito; o slot de 16 bytes reduz parte delas e deu 3\% \\
+Bloco e ocupação (v4) &
+  tempo igual de 64 a 1.024 threads por bloco &
+  confirmado nos kernels da v3 \\
+Cópias (v5) &
+  cerca de um quarto do tempo de ponta a ponta com $10^7$ consultas &
+  memória fixada tirou 17\% do tempo de ponta a ponta; \emph{streams} não
+  acrescentaram nada \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Versões otimizadas (v2 a v5)}
+\label{sec:res-versoes}
+
+Todas as versões do plano foram implementadas, validadas e medidas na campanha
+final (Seção~\ref{sec:campanha-final}, \emph{commit} \cod{5b5ac93}). Cada uma
+devolve o mesmo resultado que o gabarito em 100\% das consultas e produz
+contadores idênticos aos da versão serial.
+
+\subsubsection{Tempo por versão no tamanho real}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/versoes_tempo.pdf}
+\caption{Tempo de ponta a ponta de cada versão, com 10 milhões de consultas. Mediana de três rodadas intercaladas de 30 repetições.}
+\label{fig:versoes}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Tempo de cada versão com 10 milhões de consultas, em ms. Mediana de
+três rodadas intercaladas na mesma sessão. A diferença entre as rodadas de uma
+mesma versão foi sempre inferior a 0,2\% no tempo de kernel.}
+\label{tab:versoes}
+\begin{tabular}{llrrrr}
+\toprule
+ & & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+Versão & O que acrescenta & Kernel & Total & Kernel & Total \\
+\midrule
+v1  & kernel ingênuo                   & 75,9 & 99,8 & 66,1 & 88,5 \\
+v2  & leituras somente leitura         & 75,8 & 99,7 & 66,0 & 89,0 \\
+v3a & memória constante                & 75,6 & 99,9 & 65,7 & 88,5 \\
+v3a (compartilhada) & F4 e R4 em memória compartilhada & 75,5 & 99,9 & 65,9 & 88,5 \\
+v3b & resto sem divisão                & 75,8 & 99,7 & 65,5 & 87,8 \\
+v3c & compactação                      & 76,3 & 99,9 & 69,3 & 92,4 \\
+v4  & v3b, 256 threads por bloco       & 75,8 & 99,7 & 65,5 & 87,8 \\
+v5a & memória fixada                   & 75,8 & 83,0 & 65,5 & 73,7 \\
+v5b & \emph{streams}                   & --   & 84,6 & --   & 74,1 \\
+\midrule
+v2 com slot de 16 bytes  & & 73,5 & 97,9 & 64,4 & 86,7 \\
+v5a com slot de 16 bytes & & 73,2 & 83,2 & 63,6 & 71,1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O resultado é direto:
+
+\begin{itemize}
+  \item \textbf{v2, v3a e v3b não têm efeito mensurável} no tamanho real. O
+        tempo de kernel muda 1\% ou menos.
+  \item \textbf{v3c (compactação) é mais lenta}: 0,6\% na carga
+        \texttt{synthetic} e 4,9\% na \texttt{random}.
+  \item \textbf{v4 não muda nada}: o tamanho do bloco continua sem efeito.
+  \item \textbf{v5a reduz o tempo de ponta a ponta em 17\%}, sem alterar o
+        kernel.
+  \item \textbf{v5b não acrescenta nada} à v5a.
+\end{itemize}
+
+Quatro otimizações clássicas de GPU não deram resultado. As próximas subseções
+explicam por quê.
+
+\subsubsection{As otimizações funcionam quando a tabela é pequena}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e3v_tamanho.pdf}
+\caption{Tempo de kernel de cada versão dividido pelo da v1, em função da memória total ocupada por filtros e tabela (a tabela de rotas é reduzida por amostragem de prefixos).}
+\label{fig:e3v}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Tempo de kernel (ms) por versão e tamanho da tabela de rotas, carga
+\texttt{random}.}
+\label{tab:e3v}
+\begin{tabular}{rrrrrrr}
+\toprule
+Entradas & Memória (MiB) & v1 & v2 & v3a & v3b & v3c \\
+\midrule
+5.363     & 0,20  & 13,4 & 13,4 & 9,6  & 8,0  & 10,6 \\
+23.392    & 0,79  & 18,5 & 19,3 & 14,0 & 9,0  & 10,9 \\
+89.460    & 2,95  & 21,1 & 21,2 & 16,3 & 11,8 & 14,2 \\
+356.398   & 10,8  & 28,6 & 28,7 & 23,1 & 18,7 & 23,0 \\
+1.378.981 & 39,9  & 47,2 & 47,0 & 43,1 & 43,0 & 48,6 \\
+4.645.551 & 134,5 & 73,9 & 72,9 & 73,6 & 69,4 & 76,4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Quando filtros e tabela cabem na cache, as otimizações fazem o que se espera
+delas: a v3a é cerca de 25\% mais rápida que a v1, e a v3b chega a ser duas
+vezes mais rápida (com 23.392 entradas, 9,0 ms contra 18,5 ms). À medida que a
+tabela cresce, o ganho encolhe, e no tamanho real desaparece.
+
+As otimizações, portanto, não estão erradas. Elas barateiam as contas, e isso
+aparece enquanto as contas são o gargalo. No tamanho real o gargalo é outro.
+A v2 não tem efeito em nenhum tamanho; nesta arquitetura a leitura comum já
+usa o mesmo caminho que a leitura declarada como somente leitura. Essa
+explicação não foi verificada.
+
+\subsubsection{O teto da placa para leituras aleatórias}
+\label{sec:res-teto}
+
+Para saber qual é o limite do hardware para o padrão de acesso da consulta, o
+teste de ambiente (\cod{make check}) ganhou um segundo \emph{benchmark}:
+4 milhões de threads fazendo 8 leituras de 8 bytes cada, em posições
+pseudoaleatórias de um vetor. Ele foi medido de duas formas, com posições que
+dependem só do número da thread e com posições que dependem do valor lido
+antes, como na consulta (Tabela~\ref{tab:teto}).
+
+\begin{table}[htbp]
+\centering
+\caption{Leituras aleatórias de 8 bytes por segundo (em bilhões), conforme o
+tamanho do vetor. Medido na sessão da campanha final.}
+\label{tab:teto}
+\begin{tabular}{rrr}
+\toprule
+Vetor (MiB) & Posições independentes & Posições encadeadas \\
+\midrule
+0,5 & 10,36 & 10,35 \\
+4   & 1,24  & 1,24 \\
+32  & 0,91  & 0,91 \\
+128 & 0,89  & 0,89 \\
+256 & 0,88  & 0,88 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Quando o vetor não cabe na cache, a placa faz \textbf{cerca de 0,9 bilhão de
+leituras aleatórias por segundo}, doze vezes menos do que com o vetor na cache,
+e o valor é o mesmo nas duas formas de medir. Contando um setor de 32 bytes por
+leitura, isso equivale a 28 GB/s, menos de um terço dos 92 GB/s do acesso
+sequencial.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{../results/plots/e2_banda.pdf}
+\caption{Leituras fora da cache feitas pelo kernel da v1 por segundo, comparadas com o teto medido da placa.}
+\label{fig:teto}
+\end{figure}
+
+Os contadores dizem quantas leituras do kernel caem fora da cache: as dos três
+filtros grandes (F1, R1 e R2) e as da tabela. São 55,1 milhões por lote na
+carga \texttt{synthetic} e 54,5 milhões na \texttt{random}, de um total de 106
+e 94 milhões de leituras. Divididas pelo tempo de kernel, dão 0,73 e 0,82
+bilhão por segundo: \textbf{a v1 trabalha a 82\% e 93\% do teto da placa}
+(Figura~\ref{fig:teto}).
+
+Essa é a explicação para todos os resultados nulos. O kernel ingênuo já está
+perto do máximo de leituras aleatórias que o hardware entrega, e nenhuma das
+otimizações de v2 a v4 diminui o número de leituras:
+
+\begin{itemize}
+  \item contas mais baratas (v3b) não ajudam, porque as threads esperam pela
+        memória de qualquer forma;
+  \item a compactação (v3c) não ajuda, porque cada consulta continua lendo os
+        mesmos filtros;
+  \item o tamanho do bloco (v4) não ajuda, pelo mesmo motivo;
+  \item filtros menores ajudam (experimento E3), porque então as leituras de
+        filtro passam a cair na cache;
+  \item o slot de 16 bytes ajuda um pouco, porque elimina leituras extras.
+\end{itemize}
+
+A margem de 7\% a 18\% abaixo do teto tem duas explicações possíveis, não
+testadas: as leituras da consulta são encadeadas por desvios, e um quarto das
+buscas na tabela com slots de 12 bytes precisa de dois setores.
+
+\subsubsection{Compactação: a métrica melhorou, o tempo não}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/v3c_compactacao.pdf}
+\caption{Efeito da compactação (v3c) em três medidas: threads ativas por \emph{warp}, etapas executadas por \emph{warps} e tempo do kernel.}
+\label{fig:v3c}
+\end{figure}
+
+A compactação é o caso mais instrutivo do trabalho. Ela atinge exatamente o
+que foi projetada para atingir:
+
+\begin{itemize}
+  \item o número médio de threads ativas por \emph{warp} sobe de 10,7 para
+        25,8 (de 33\% para 80\%) na carga \texttt{random}, e de 22,3 para 27,6
+        na \texttt{synthetic};
+  \item o número de etapas executadas por \emph{warps} cai de 8,64 para 3,59
+        milhões na \texttt{random}, uma redução de 58\%;
+  \item os contadores são idênticos aos da versão serial, de modo que cada
+        consulta passou pelos mesmos testes, na mesma ordem.
+\end{itemize}
+
+E o tempo do kernel não cai: sobe de 66,1 para 69,3 ms na \texttt{random}. O
+aumento vem do custo de organizar as listas, com treze barreiras de
+sincronização por bloco. Mesmo com a tabela pequena, em que as contas são o
+gargalo, a v3c é mais lenta que a v3b (Tabela~\ref{tab:e3v}).
+
+A lição é geral: melhorar uma métrica intermediária, por mais razoável que ela
+pareça, não garante melhorar o tempo. O que importa é o gargalo, e o gargalo
+aqui eram as leituras.
+
+\subsubsection{Tamanho do bloco nos kernels da v3 (v4)}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{../results/plots/e5v_bloco.pdf}
+\caption{Tempo do kernel das versões v3b e v3c em função do número de threads por bloco.}
+\label{fig:e5v}
+\end{figure}
+
+A ocupação teórica continua em 100\% para todos os tamanhos, nas duas versões,
+e o tempo da v3b não muda: de 83,6 a 86,0 ms na carga \texttt{synthetic} e de
+72,1 a 75,2 ms na \texttt{random}. A v3c também é estável de 64 a 512 threads,
+e piora com 1.024 (119,9 ms na \texttt{random}), em que as listas são longas e
+as esperas nas barreiras envolvem 32 \emph{warps}. A v4 fica definida como a
+v3b com 256 threads por bloco, sem ganho. (Esta varredura foi feita numa sessão
+em que a placa estava cerca de 10\% mais lenta que na campanha final.)
+
+\subsubsection{Cópias: memória fixada e \emph{streams} (v5)}
+
+Com memória fixada, a cópia dos IPs para a placa cai de 11,6 para 3,3 ms e a
+dos resultados de 12,0 para 3,4 ms. O tempo de ponta a ponta cai de 99,8 para
+83,0 ms na carga \texttt{synthetic} e de 88,5 para 73,7 ms na \texttt{random},
+17\% nos dois casos.
+
+Dividir o lote em pedaços e sobrepor cópias e kernel em várias \emph{streams}
+não trouxe ganho adicional (Tabela~\ref{tab:pipeline}). Depois da memória
+fixada, as cópias somam menos de 7 ms num total de mais de 70, e pedaços
+pequenos pioram o tempo, porque cada pedaço paga o custo fixo de uma chamada de
+kernel.
+
+\begin{table}[htbp]
+\centering
+\caption{Tempo de ponta a ponta (ms) da v5b conforme o tamanho do pedaço. O
+número de \emph{streams} (1, 2 ou 4) mudou o resultado em menos de 0,5 ms; a
+tabela mostra a mediana entre eles.}
+\label{tab:pipeline}
+\begin{tabular}{lrr}
+\toprule
+Configuração & \texttt{synthetic} & \texttt{random} \\
+\midrule
+v5a (sem pedaços) & 82,9 & 73,6 \\
+v5b, pedaços de 250 mil     & 92,0 & 80,3 \\
+v5b, pedaços de 1 milhão    & 85,7 & 75,8 \\
+v5b, pedaços de 2,5 milhões & 84,8 & 73,8 \\
+v5b, pedaços de 5 milhões   & 83,6 & 73,6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Slot de 16 bytes na tabela hash}
+
+A decisão D7 tinha deixado para esta etapa a comparação entre slots de 12 e de
+16 bytes. Com 12 bytes, dois em cada oito slots atravessam a fronteira de um
+setor de 32 bytes, e lê-los exige dois setores. Com 16 bytes isso não ocorre.
+
+O efeito medido é pequeno e consistente: o kernel fica 3,2\% mais rápido na
+carga \texttt{synthetic} e 2,7\% na \texttt{random} (v2), e 3,4\% e 2,8\% na
+versão final (v5a), com diferença entre rodadas inferior a 0,2\%. Em
+contrapartida a tabela cresce de 106 para 142 MiB, e a versão serial fica de
+2\% a 4\% mais lenta, porque na CPU o que pesa é o tamanho total da estrutura.
+
+Pelo critério definido antes da medição (adotar apenas se o kernel ficasse mais
+rápido que a variação entre rodadas, nas duas cargas), o slot de 16 bytes é o
+melhor layout para a GPU. Ele está disponível como opção de compilação. As
+comparações entre versões deste relatório usam todas o slot de 12 bytes, para
+que cada número reflita uma única mudança.
+
+\subsubsection{Resultado final}
+
+\begin{table}[htbp]
+\centering
+\caption{Resumo com 10 milhões de consultas, na sessão da campanha final. Tempos
+de ponta a ponta em ms.}
+\label{tab:final}
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+Versão & Tempo & Mlookups/s & Tempo & Mlookups/s \\
+\midrule
+ipBF serial (v0) & 5.073 & 1,97  & 4.829 & 2,07 \\
+Trie             & 3.176 & 3,15  & 1.454 & 6,88 \\
+v1               & 99,8  & 100,2 & 88,5  & 113,0 \\
+v5a (final)      & 83,0  & 120,4 & 73,7  & 135,6 \\
+\midrule
+\emph{Speedup} da v1 sobre a serial  & \multicolumn{2}{r}{50,8} & \multicolumn{2}{r}{54,6} \\
+\emph{Speedup} da v5a sobre a serial & \multicolumn{2}{r}{61,1} & \multicolumn{2}{r}{65,5} \\
+\emph{Speedup} da v5a sobre a trie   & \multicolumn{2}{r}{38,2} & \multicolumn{2}{r}{19,7} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A versão final processa de 120 a 136 milhões de consultas por segundo, de 61 a
+65 vezes a versão serial e de 20 a 38 vezes a trie. Quase todo esse ganho vem
+da paralelização em si: a v1 já é de 51 a 55 vezes mais rápida que a serial, e
+todas as otimizações juntas acrescentam um fator de 1,2, inteiramente devido à
+cópia com memória fixada.
+
+\subsection{O que a v0 ensina para as versões em GPU}
+
+\begin{itemize}
+  \item \textbf{A memória deve ser o gargalo.} São 28 MiB de filtros e 106 MiB
+        de tabela, acessados em posições imprevisíveis, contra 1 MiB de cache
+        L2 na placa.
+  \item \textbf{Poucos acessos decidem quase tudo.} F1 na rodada /32 resolve
+        94\% das consultas dessa rodada. A ordem dos testes já é favorável.
+  \item \textbf{Há leituras que nunca mudam a decisão.} F2, F3 e F4 nas
+        rodadas /24, /16 e /8 podem ser candidatos a remoção, ou a ficar em
+        memória rápida, já que são filtros muito pequenos (experimento E8).
+  \item \textbf{A divergência dependerá da carga.} A carga \texttt{random}
+        espalha as saídas por rodadas e filtros diferentes.
+  \item \textbf{O formato do filtro 3D não é um parâmetro a explorar.} Pela
+        equivalência com um filtro de uma dimensão (decisão D3), só o tamanho
+        total importa.
+\end{itemize}
+
+\subsection{Ameaças à validade}
+
+\begin{itemize}
+  \item \textbf{Next hop sintético.} O ASN de origem substitui o next hop
+        real. Isso não afeta o desempenho, mas a distribuição de valores não é
+        a de um roteador.
+  \item \textbf{Cargas sintéticas.} Não foi possível obter tráfego real, e
+        nenhuma das duas cargas tem a distribuição de destinos de um tráfego
+        real. A \texttt{synthetic} dá o mesmo peso a
+        todos os prefixos, e a \texttt{random} a todos os endereços.
+  \item \textbf{Validação por amostragem.} ``100\% idêntico'' vale para as
+        consultas feitas. O autoteste e o teste dos testes reduzem o risco de
+        um erro em casos não sorteados, mas não o eliminam.
+  \item \textbf{Variação de tempo.} Discutida na
+        Seção~\ref{sec:res-tempo}.
+  \item \textbf{Variação da GPU entre sessões.} O kernel da v1 levou cerca de
+        84 ms numa sessão e 76 ms em outra, no mesmo dia, e o teto de leituras
+        aleatórias variou na mesma proporção (0,79 e 0,89 bilhão por segundo).
+        Por isso as versões só são comparadas dentro de uma mesma sessão, em
+        rodadas intercaladas, e tabelas de sessões diferentes não devem ser
+        comparadas entre si em valores absolutos.
+  \item \textbf{Um único \emph{snapshot}.} Todos os números são do RIB de
+        01/11/2026.
+\end{itemize}
+
+\subsection{Pontos em aberto}
+
+Não haverá medições com tráfego real: o acesso aos traços da CAIDA não foi
+obtido (Seção~\ref{sec:dados}).
+
+\pendente{testar as interpretações marcadas como não verificadas nesta seção.}

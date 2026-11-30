@@ -25,9 +25,17 @@ core*
 .DS_Store
 *:Zone.Identifier
 
-# final report: kept local, not versioned (only the folder is tracked)
-latex/*
-!latex/.gitkeep
+# LaTeX build outputs (the report sources in latex/ are versioned)
+latex/*.aux
+latex/*.log
+latex/*.out
+latex/*.toc
+latex/*.fls
+latex/*.fdb_latexmk
+latex/*.synctex.gz
+latex/*.bbl
+latex/*.blg
+latex/main.pdf
 
 # Claude Code (personal preferences)
 CLAUDE.local.md
@@ -36,5 +44,3 @@ CLAUDE.local.md
 # papers (copyrighted; keep local only)
 docs/ref/*.pdf
 
-# figures are regenerated from the CSVs by `make plots`
-results/plots/

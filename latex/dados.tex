@@ -1,0 +1,147 @@
+\section{Dados}
+\label{sec:dados}
+
+O experimento precisa de duas coisas: uma tabela de rotas, que alimenta os
+filtros e a tabela hash, e uma sequência de endereços de destino, que são as
+consultas.
+
+\subsection{Tabela de rotas: RouteViews}
+
+A tabela vem do projeto RouteViews~\cite{routeviews}, que publica cópias da
+tabela BGP completa (RIB) vista por coletores espalhados pela Internet. Foi
+usado o coletor \cod{route-views2}, com o \emph{snapshot} de 1º de novembro de
+2026, 00:00 UTC (arquivo \cod{rib.20261101.0000.bz2}, 78 MB).
+
+O script \cod{scripts/extract_prefixes.sh} converte o RIB com o \cod{bgpdump}
+e produz \cod{data/processed/prefixes.txt}, com uma linha por prefixo no
+formato \cod{a.b.c.d/len ASN}. O processamento faz três coisas:
+
+\begin{itemize}
+  \item mantém apenas prefixos IPv4;
+  \item remove repetições, já que o mesmo prefixo é anunciado por vários
+        vizinhos do coletor (fica a primeira ocorrência);
+  \item usa o \textbf{ASN de origem} (o último AS do caminho) como next hop.
+\end{itemize}
+
+O ASN de origem é um substituto. O RIB de um coletor não diz por qual porta um
+roteador real encaminharia o pacote, e o ASN de origem dá um valor de 32 bits
+estável e fácil de conferir para cada prefixo. Para o estudo de desempenho o
+que importa é que cada prefixo tenha um valor associado a ser recuperado.
+
+O resultado tem \textbf{1.160.795 prefixos únicos}. A
+Tabela~\ref{tab:comprimentos} mostra a distribuição por comprimento.
+
+\begin{table}[htbp]
+\centering
+\caption{Distribuição dos prefixos por comprimento (RIB de 01/11/2026).}
+\label{tab:comprimentos}
+\begin{tabular}{rr@{\hskip 2em}rr@{\hskip 2em}rr}
+\toprule
+Compr. & Prefixos & Compr. & Prefixos & Compr. & Prefixos \\
+\midrule
+/8  & 16      & /17 & 8.651   & /25 & 356 \\
+/9  & 14      & /18 & 13.794  & /26 & 543 \\
+/10 & 39      & /19 & 26.452  & /27 & 990 \\
+/11 & 97      & /20 & 48.634  & /28 & 58 \\
+/12 & 300     & /21 & 56.998  & /29 & 86 \\
+/13 & 594     & /22 & 119.461 & /30 & 17 \\
+/14 & 1.210   & /23 & 119.940 & /31 & 6 \\
+/15 & 2.188   & /24 & 746.187 & /32 & 156 \\
+/16 & 14.008  &     &         &     &     \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Três observações sobre essa tabela influenciam o resto do trabalho:
+
+\begin{itemize}
+  \item \textbf{64\% dos prefixos são /24} (746.187), e 98\% têm comprimento
+        entre /17 e /24. Depois da expansão de prefixos
+        (Seção~\ref{sec:expansao}) quase todas as entradas viram /24.
+  \item \textbf{Não há rota padrão} (/0) nem prefixos mais curtos que /8. O
+        código trata esses casos mesmo assim, e eles são cobertos pelo
+        autoteste, mas não aparecem nos dados reais.
+  \item Há 2.212 prefixos mais longos que /24. São poucos, mas cada um gera
+        até 128 entradas /32 na expansão.
+\end{itemize}
+
+Ao carregar o arquivo, o programa confere cada linha, zera os bits depois do
+prefixo e descarta prefixos repetidos. Neste RIB nada precisou ser corrigido:
+as 1.160.795 linhas foram aceitas como estavam.
+
+\subsection{Consultas}
+
+As consultas ficam em um arquivo binário, uma sequência de inteiros de 32 bits
+\emph{little-endian}, um endereço de destino por pacote. Dentro do programa os
+endereços estão sempre na ordem em que o primeiro octeto ocupa os bits mais
+altos. Cada arquivo tem 10 milhões de endereços.
+
+\subsubsection{Cargas usadas}
+
+A proposta previa traços reais da CAIDA, mas o acesso não foi obtido
+(ver abaixo). Todos os experimentos usam duas cargas geradas por
+\cod{scripts/pcap_to_queries.py}, ambas com semente fixa (42) para que os
+resultados sejam reproduzíveis:
+
+\begin{description}
+  \item[\texttt{synthetic}] Para cada consulta sorteia-se um prefixo da tabela,
+        com a mesma probabilidade para todos, e depois sorteiam-se os bits
+        livres dentro dele. Toda consulta tem rota.
+  \item[\texttt{random}] Endereços de 32 bits sorteados uniformemente. Parte
+        deles cai em regiões sem rota.
+\end{description}
+
+As duas cargas se complementam. A \texttt{synthetic} exercita o caminho em que
+a rota é encontrada, quase sempre na rodada /24. A \texttt{random} espalha as
+consultas por todas as rodadas e é a única que exercita o caminho ``sem
+rota''. A Tabela~\ref{tab:cargas} mostra onde as consultas terminam em cada
+uma, medido pelos contadores de software.
+
+\begin{table}[htbp]
+\centering
+\caption{Em que rodada cada consulta termina (10 milhões de consultas por
+carga).}
+\label{tab:cargas}
+\begin{tabular}{lrr}
+\toprule
+Termina em & \texttt{synthetic} & \texttt{random} \\
+\midrule
+/32      & 0,19\%  & 0,00\% \\
+/24      & 98,59\% & 26,82\% \\
+/16      & 1,21\%  & 41,55\% \\
+/8       & 0,00\%  & 4,78\% \\
+sem rota & 0,00\%  & 26,85\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Na carga \texttt{random}, 26,85\% das consultas não têm rota. Isso corrige uma
+expectativa que estava na documentação inicial do projeto, de que essa carga
+cairia ``na maior parte'' em endereços sem rota: como a maior parte do espaço
+IPv4 está anunciada, quase três quartos dos endereços sorteados têm rota.
+
+\subsubsection{Por que não há tráfego real}
+
+A proposta previa usar traços anonimizados da CAIDA como consultas. O acesso
+foi solicitado, mas não foi concedido durante o trabalho, e as duas cargas
+acima são, portanto, as definitivas. O script de conversão de arquivos
+\cod{.pcap} continua no repositório, mas não foi usado.
+
+Duas observações ajudam a situar essa limitação:
+
+\begin{itemize}
+  \item \textbf{Mesmo os traços da CAIDA não seriam tráfego ``real'' para esta
+        tabela.} Eles são anonimizados com CryptoPAn, que preserva prefixos
+        mas troca os endereços, com uma chave que muda a cada ano. Os destinos
+        não corresponderiam aos prefixos do RouteViews, e a distribuição de
+        acertos seria diferente da de um roteador de verdade.
+  \item \textbf{As cargas usadas são um caso desfavorável para a cache.}
+        Tráfego real repete muito os mesmos destinos; as duas cargas espalham
+        as consultas de maneira uniforme, sobre os prefixos ou sobre os
+        endereços. Como o gargalo medido são as leituras fora da cache
+        (Seção~\ref{sec:res-teto}), é de esperar que tráfego real se comporte
+        melhor do que os números deste relatório, e não pior. Essa expectativa
+        não foi medida.
+\end{itemize}
+
+Todo resultado deste relatório indica com qual das duas cargas foi obtido.

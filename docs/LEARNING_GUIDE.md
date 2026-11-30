@@ -1234,7 +1234,7 @@ Uma observação sobre as medições: a própria GPU muda de ritmo entre sessõe
 | **Trie** | árvore em que cada nível corresponde a um bit (ou símbolo) da chave. |
 | **VRAM** | a memória própria da placa de vídeo. |
 | ***Warp*** | grupo de 32 threads da GPU que executam a mesma instrução juntas. |
-| ***Workload*** | o conjunto de consultas usado num experimento (synthetic, random, caida). |
+| ***Workload*** | o conjunto de consultas usado num experimento (synthetic ou random). |
 
 ---
 

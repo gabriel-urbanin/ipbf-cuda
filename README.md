@@ -59,13 +59,10 @@ scripts/extract_prefixes.sh data/routeviews/rib.20261101.0000.bz2
 ```
 The script also prints the distribution by prefix length, useful for sizing the filters.
 
-### CAIDA (lookup traffic)
-Anonymized traces require **registration and acceptance of the usage policy** at <https://www.caida.org/catalog/datasets/request_user_info_forms/passive_dataset_request/> (approval usually takes 2–3 business days). Download only one or two short trace files into `data/caida/` and run:
-```bash
-source .venv/bin/activate
-python scripts/pcap_to_queries.py data/caida/*.pcap.gz -o data/processed/queries.bin
-```
-Until access is granted, generate a synthetic workload from the prefixes themselves:
+### Queries (lookup traffic)
+The proposal planned to use anonymized CAIDA traces, but access was never granted, so the project's definitive workloads are generated. (`scripts/pcap_to_queries.py` can still convert `.pcap.gz` files into the query format; that path was not used.)
+
+A synthetic workload drawn from the prefixes themselves:
 ```bash
 python scripts/pcap_to_queries.py --synthetic 10000000 --prefixes data/processed/prefixes.txt -o data/processed/queries.bin
 ```
@@ -132,7 +129,7 @@ python3 scripts/sweep.py all --dry-run   # list the grid and what is already don
 python3 scripts/sweep.py all             # run it (resumable; about 40 minutes; keep the machine idle)
 python3 scripts/sweep.py versions        # every GPU version in interleaved rounds (also e3v, e5v, e6p)
 make slot16                              # bin/ip_lookup_slot16: 16-byte table slots, labels get +s16
-make plots                               # results/plots/*.pdf and .png from the CSVs
+make plots                               # results/plots/*.pdf and .png from the CSVs (Python only, no GPU)
 make ptxas                               # registers and shared memory per kernel
 ```
 
@@ -183,6 +180,23 @@ Do not run WSL benchmarks while a profiling run is active: both use the same GPU
 
 If nvprof cannot be made to work, the report can still rely on the Level 1 metrics, and this limitation should be stated.
 
+## 6. Continuing on a machine without the GPU
+
+The measurements are finished and everything needed to analyse them is in the repository. On a machine without an NVIDIA GPU (for example a Mac) nothing under `src/` can be built or run, and `data/` is not versioned. What works:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+make plots                        # regenerate results/plots/ from the CSVs
+cd latex && latexmk -pdf main.tex # needs a TeX distribution (MacTeX); or use Overleaf
+```
+
+- Timings: `results/*.csv`, one row per repetition, with the code version in `git_commit`.
+- Counters, filter sizes, occupancy: `results/*_facts.csv` (schema in `docs/MEASUREMENT.md`).
+- Full program output of the final runs, self-test, `make check`, `make ptxas` and the environment: `results/logs/`.
+- Explanations: `docs/LEARNING_GUIDE.md` (Portuguese). Report: `latex/`.
+
+For Overleaf, upload `latex/` and `results/plots/` keeping the two folders side by side, because the report includes figures from `../results/plots/`.
+
 ## Layout
 
 ```
@@ -209,8 +223,8 @@ src/cuda_utils.cuh       CUDA_CHECK and GpuTimer
 scripts/                 RouteViews -> prefixes; CAIDA pcap -> queries; win_profile.sh (nvprof on Windows);
                          patch_cuda_glibc.sh (patches CUDA headers for glibc 2.41+)
 scripts/sweep.py         resumable runner for the measurement sweeps
-scripts/plots/           plotting scripts (CSV -> results/plots/, not versioned)
+scripts/plots/           plotting scripts (CSV -> results/plots/)
 data/                    raw and processed data (not versioned)
-results/                 experiment CSVs
-latex/                   final report (Brazilian Portuguese, one .tex per section; not versioned)
+results/                 experiment CSVs, figures (plots/) and saved program output (logs/)
+latex/                   final report (Brazilian Portuguese, one .tex per section)
 ```

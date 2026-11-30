@@ -1,0 +1,844 @@
+\section{Metodologia}
+\label{sec:metodologia}
+
+Esta seção descreve o algoritmo, os problemas encontrados no artigo original,
+as decisões tomadas para chegar a uma implementação completa (com o motivo de
+cada uma), a forma de validar os resultados e o protocolo de medição.
+
+\subsection{Visão geral}
+
+O programa tem duas fases. Na \textbf{construção}, feita uma única vez na CPU,
+os prefixos são expandidos em entradas, e as entradas alimentam oito filtros e
+uma tabela hash. Na \textbf{consulta}, repetida para cada endereço de destino,
+os filtros são testados em até quatro rodadas (/32, /24, /16 e /8); quando
+todos respondem ``talvez'', a tabela hash confirma e devolve o next hop.
+
+O papel de cada estrutura é diferente. Os filtros são pequenos e respondem
+rápido, mas podem errar para o lado do ``talvez''. A tabela é exata, mas é
+grande e cada acesso a ela é caro. O filtro existe para evitar visitas
+desnecessárias à tabela.
+
+\subsection{Bloom filter e Bloom filter 3D}
+
+Um Bloom filter~\cite{bloom} é um vetor de bits que representa um conjunto.
+Para inserir um item, calcula-se um hash do item e liga-se o bit naquela
+posição. Para consultar, olha-se o mesmo bit: se está desligado, o item
+\emph{com certeza} não foi inserido; se está ligado, \emph{talvez} tenha sido,
+porque outro item pode ter ligado o mesmo bit. Esse segundo caso, quando o item
+não está no conjunto, é um \textbf{falso positivo}. Não existe falso negativo.
+
+No Bloom filter 3D do artigo, os bits ficam num arranjo $B[x][y][z]$ de
+palavras de $\beta = 64$ bits, com $x$, $y$ e $z$ primos. O tamanho total é
+$m = x \cdot y \cdot z \cdot \beta$ bits. Cada item usa um único bit, escolhido
+por quatro restos de divisão do mesmo hash $h$ de 32 bits:
+\begin{align*}
+  i &= h \bmod x, & j &= h \bmod y, & k &= h \bmod z, & \rho &= h \bmod \beta .
+\end{align*}
+A inserção faz $B[i][j][k] \leftarrow B[i][j][k] \;|\; (1 \ll \rho)$, e o teste
+verifica se $(B[i][j][k] \gg \rho) \;\&\; 1$ vale 1. Na memória, o arranjo é um
+vetor comum de \cod{uint64_t}, e a posição da palavra é
+$(i \cdot y + j) \cdot z + k$.
+
+Com $n$ itens distintos e $m$ bits, a fração esperada de bits ligados é
+\begin{equation}
+  \label{eq:fill}
+  f = 1 - e^{-n/m} = 1 - e^{-1/c},
+\end{equation}
+onde $c = m/n$ é o número de \textbf{bits por item}. Como cada item usa um bit
+só, $f$ é também a probabilidade de um item que não está no conjunto dar falso
+positivo naquele filtro. Com $c = 16$, $f \approx 6{,}1\%$; com $c = 8$,
+$f \approx 11{,}8\%$.
+
+\subsection{O ipBF}
+
+O ipBF~\cite{ipbf} insere cada endereço $o_1.o_2.o_3.o_4$ em oito filtros 3D:
+quatro com os octetos na ordem normal (aqui chamados F1 a F4) e quatro na
+ordem invertida (R1 a R4). A cada nível a chave perde o primeiro octeto
+(Tabela~\ref{tab:chaves-artigo}).
+
+\begin{table}[htbp]
+\centering
+\caption{Chaves dos oito filtros no artigo original.}
+\label{tab:chaves-artigo}
+\begin{tabular}{clllll}
+\toprule
+Nível & Filtro & Chave & & Filtro & Chave \\
+\midrule
+1 & F1 & $o_1\,o_2\,o_3\,o_4$ & & R1 & $o_4\,o_3\,o_2\,o_1$ \\
+2 & F2 & $o_2\,o_3\,o_4$      & & R2 & $o_3\,o_2\,o_1$ \\
+3 & F3 & $o_3\,o_4$           & & R3 & $o_2\,o_1$ \\
+4 & F4 & $o_4$                & & R4 & $o_1$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A consulta percorre duas cadeias em sequência. A cadeia direta testa F1, F2,
+F3 e F4 e para no primeiro ``não''. Se ela passar, a cadeia invertida testa R1
+a R4 da mesma forma. O endereço é considerado presente só se os oito filtros
+responderem ``talvez'', e apenas nesse caso a tabela hash é consultada.
+
+\subsection{Problemas encontrados no artigo}
+
+A leitura cuidadosa do artigo revelou erros e lacunas, listados na
+Tabela~\ref{tab:errata}. Eles estão registrados em \cod{docs/ipBF.md}, que
+passou a ser a fonte do algoritmo no projeto.
+
+\begin{table}[htbp]
+\centering
+\caption{Erros e lacunas do artigo do ipBF e o que foi feito.}
+\label{tab:errata}
+\begin{tabular}{lp{6.3cm}p{6.3cm}}
+\toprule
+Id & Problema & Tratamento \\
+\midrule
+E1 & A equação do teste de bit está invertida: dá resultado não nulo quando o
+     bit está \emph{desligado}. & Usa-se o teste convencional,
+     $(B \gg \rho) \;\&\; 1$. \\
+E2 & A notação troca $j$ por $y$ em um dos restos. & Lê-se $j = h \bmod y$. \\
+E3 & O texto diz que um endereço IPv4 tem 32 \emph{bytes}. & São 32 bits. \\
+E4 & Afirma que um falso positivo é ``impraticável'', sem experimentos. &
+     A taxa de falsos positivos é medida (Seção~\ref{sec:res-fp}). \\
+E5 & Não há avaliação experimental, nem valores para $x$, $y$, $z$, nem a
+     variante do hash. & Viram decisões e parâmetros de experimento. \\
+E6 & A tabela hash é descrita como ``on-chip'', sem chave, tamanho ou
+     tratamento de colisão. & Decisões D4, D7 e D8. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A lacuna mais importante não é um erro de digitação: o ipBF testa a presença
+de um \textbf{endereço exato} e não define como fazer \emph{longest prefix
+match} sobre prefixos CIDR. Isso é tratado na decisão D1.
+
+\subsection{Decisões de implementação}
+\label{sec:decisoes}
+
+Cada decisão abaixo fechou uma lacuna do artigo. Para cada uma são dados o
+problema, as alternativas consideradas, a escolha e o motivo. As decisões D1 a
+D6 foram tomadas antes de escrever código; D7 e D8 surgiram durante o
+planejamento da v0.
+
+\subsubsection{D1: de endereço exato para LPM por expansão de prefixos}
+\label{sec:expansao}
+
+\textbf{Problema.} A tabela de rotas tem prefixos de qualquer comprimento, e o
+ipBF só sabe responder se um endereço exato foi inserido.
+
+\textbf{Alternativas.}
+(a)~Inserir apenas o endereço de rede de cada prefixo e consultar o IP exato:
+simples, mas não modela roteamento, porque quase nenhum IP de destino é igual a
+um endereço de rede.
+(b)~Expandir cada prefixo para o próximo comprimento múltiplo de 8.
+(c)~Manter um ipBF por comprimento de prefixo, até 33 instâncias com oito
+filtros cada.
+
+\textbf{Escolha: (b).} Todo prefixo $/L$ é substituído por $2^{B-L}$ prefixos
+de comprimento $B$, onde $B$ é o próximo valor em $\{8, 16, 24, 32\}$ maior ou
+igual a $L$. Por exemplo, \cod{10.1.4.0/22} vira quatro prefixos /24:
+\cod{10.1.4.0}, \cod{10.1.5.0}, \cod{10.1.6.0} e \cod{10.1.7.0}. Cada resultado
+é uma \textbf{entrada}: o par (endereço com os octetos restantes zerados,
+comprimento). Esse par é a chave dos filtros e da tabela hash.
+
+\textbf{Motivo.} A expansão combina com a estrutura por octetos do ipBF e
+limita a consulta a quatro rodadas, contra até 33 na alternativa (c), que
+também gastaria muito mais memória. O preço é o aumento do número de entradas,
+que precisa ser medido (Seção~\ref{sec:res-expansao}).
+
+\textbf{Regra de colisão.} Dois prefixos podem gerar a mesma entrada. Com
+\cod{10.1.4.0/22} (next hop 300) e \cod{10.1.6.0/23} (next hop 400), ambos
+geram \cod{10.1.6.0/24}. Fica o next hop do prefixo original \emph{mais
+longo}, aqui o /23, porque é ele que o LPM escolheria para qualquer endereço
+daquela entrada. Se a regra fosse outra, a consulta de \cod{10.1.6.77}
+devolveria 300 em vez de 400. Na implementação, as entradas geradas são
+ordenadas por (comprimento expandido, endereço, comprimento original
+decrescente) e fica a primeira de cada grupo.
+
+\textbf{Consulta.} Para $L$ em 32, 24, 16 e 8, nessa ordem, forma-se a chave
+(IP com os bits depois de $L$ zerados, $L$), testam-se os oito filtros e, se
+todos passarem, consulta-se a tabela. A primeira confirmação é a resposta. Se
+nenhuma rodada confirmar, o resultado é ``sem rota''.
+
+\textbf{Por que a primeira confirmação é a resposta certa.} Seja $P$ o prefixo
+original mais longo que cobre o IP, expandido para o comprimento $B$. Em
+rodadas mais longas que $B$ nada pode ser confirmado, porque uma entrada ali
+teria vindo de um prefixo original mais longo que $P$ cobrindo o IP, e esse
+prefixo não existe. Na rodada $B$ a entrada existe, e pela regra de colisão
+ela guarda o next hop do prefixo mais longo que a gerou, que é o próprio $P$.
+
+\subsubsection{D2: função de hash}
+
+\textbf{Problema.} O artigo cita ``Murmur'' sem dizer a variante nem sobre o
+que o hash é calculado.
+
+\textbf{Escolha.} MurmurHash3, variante \cod{x86_32}~\cite{murmur}, calculada
+sobre os \emph{bytes} da chave: de 1 a 4 octetos, seguidos de um byte com o
+comprimento (8, 16, 24 ou 32). Os oito filtros usam a mesma semente.
+
+\textbf{Motivo.} A variante de 32 bits usa só operações inteiras de 32 bits, o
+que é barato na GPU e permite ter exatamente a mesma função na CPU e na GPU.
+Calcular o hash sobre os bytes, e não sobre o texto ``10.1.6.0'', evita o custo
+de formatar o endereço e elimina qualquer ambiguidade de representação.
+
+\textbf{O comprimento entra na chave.} Sem ele haveria confusão entre entradas
+de comprimentos diferentes com o mesmo endereço. Se só existir
+\cod{10.0.0.0/24}, a consulta de \cod{10.0.1.5} gera, na rodada /16, o endereço
+\cod{10.0.0.0}; sem o comprimento na chave, o programa encontraria uma rota que
+não existe. As chaves ficam como na Tabela~\ref{tab:chaves}.
+
+\begin{table}[htbp]
+\centering
+\caption{Bytes da chave de cada filtro na implementação ($L$ é o comprimento).}
+\label{tab:chaves}
+\begin{tabular}{clll}
+\toprule
+Nível & Direta (F) & Invertida (R) & Bytes \\
+\midrule
+1 & $o_1\,o_2\,o_3\,o_4\,L$ & $o_4\,o_3\,o_2\,o_1\,L$ & 5 \\
+2 & $o_2\,o_3\,o_4\,L$      & $o_3\,o_2\,o_1\,L$      & 4 \\
+3 & $o_3\,o_4\,L$           & $o_2\,o_1\,L$           & 3 \\
+4 & $o_4\,L$                & $o_1\,L$                & 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Detalhe de implementação.} A chave é passada à função de hash
+empacotada num inteiro de 64 bits, e não por ponteiro. Assim a função não usa
+vetores nem leituras desalinhadas e compila do mesmo jeito para CPU e GPU. O
+resultado é idêntico ao da implementação de referência sobre a sequência de
+bytes, o que o autoteste confere com 22 vetores de teste.
+
+\textbf{Chaves constantes.} Como os octetos depois do prefixo são zerados,
+algumas chaves da cadeia direta deixam de depender do IP
+(Tabela~\ref{tab:constantes}). Um filtro com chave constante responde
+``talvez'' sempre. Na v0 os oito filtros são testados em todas as rodadas
+mesmo assim, para manter a fidelidade ao artigo; pular esses testes seria uma
+otimização, a ser documentada como desvio.
+
+\begin{table}[htbp]
+\centering
+\caption{Filtros com chave constante e filtros cuja chave contém a entrada
+inteira, por rodada.}
+\label{tab:constantes}
+\begin{tabular}{lll}
+\toprule
+Rodada & Chave constante & Chave contém a entrada inteira \\
+\midrule
+/32 & nenhum     & F1, R1 \\
+/24 & F4         & F1, R1, R2 \\
+/16 & F3, F4     & F1, R1, R2, R3 \\
+/8  & F2, F3, F4 & F1, R1, R2, R3, R4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{D3: dimensões dos filtros}
+
+\textbf{Problema.} O artigo não dá valores para $x$, $y$ e $z$.
+
+\textbf{Escolha.} Cada filtro é dimensionado para cerca de $c$ bits por item,
+contando as chaves \emph{distintas} daquele filtro (e não o número de
+entradas, porque muitas entradas compartilham a mesma chave nos níveis 2 a 4).
+O alvo é $\lceil c \cdot n / 64 \rceil$ palavras, e são escolhidos os três
+primos \textbf{ímpares, distintos e consecutivos} de menor produto que alcance
+esse alvo. O menor filtro possível é $3 \times 5 \times 7 = 105$ palavras. O
+valor padrão é $c = 16$; $c$ pode ser fracionário, e as dimensões também podem
+ser informadas diretamente na linha de comando.
+
+\textbf{Por que primos distintos.} Se duas dimensões fossem iguais, por exemplo
+$x = y$, os índices $h \bmod x$ e $h \bmod y$ seriam sempre iguais, e apenas
+$1/x$ das palavras seria alcançável. O filtro teria muito mais falsos
+positivos do que o tamanho sugere.
+
+\textbf{Por que ímpares.} O índice do bit, $\rho = h \bmod 64$, usa os 6 bits
+mais baixos de $h$. Com uma dimensão igual a 2, o índice correspondente seria o
+bit mais baixo de $h$, que também é o bit mais baixo de $\rho$, e metade dos
+bits nunca seria usada.
+
+\textbf{Uma consequência importante.} Com $x$, $y$ e $z$ primos ímpares
+distintos, os números $x$, $y$, $z$ e 64 são primos entre si dois a dois. Pelo
+Teorema Chinês do Resto, a função $h \mapsto (i, j, k, \rho)$ é uma bijeção
+sobre $h \bmod (64\,x\,y\,z)$. Em outras palavras, o Bloom filter 3D é
+equivalente a um Bloom filter comum de $m = 64\,x\,y\,z$ bits, com um único
+hash e posição $h \bmod m$, apenas com os bits guardados em outra ordem.
+\textbf{Só o produto $x \cdot y \cdot z$ afeta a taxa de falsos positivos; o
+formato do arranjo não.} O artigo não faz essa observação. Ela simplifica os
+experimentos: basta variar o tamanho total do filtro.
+
+\textbf{Limite.} Como o hash tem 32 bits, um filtro não pode endereçar mais que
+$2^{32}$ bits, ou $2^{26}$ palavras. O construtor recusa filtros maiores.
+
+\subsubsection{D4: tabela hash de resolução}
+
+\textbf{Problema.} O artigo menciona uma tabela hash sem dar detalhes.
+
+\textbf{Escolha.} Endereçamento aberto com sondagem linear (\emph{linear
+probing}) num vetor plano. A chave é o par (endereço, comprimento) e o valor é
+o next hop. Na colisão tenta-se a posição seguinte, voltando ao início depois
+da última. A busca termina ao achar a chave ou uma posição vazia.
+
+\textbf{Motivo.} Um vetor plano sem ponteiros é copiado para a GPU com uma
+única chamada, e as posições visitadas numa sondagem são vizinhas na memória.
+Além disso, a versão serial e a versão CUDA usam \textbf{a mesma estrutura e a
+mesma função de busca}. Usar um \cod{std::unordered_map} só na versão serial
+tornaria a comparação de desempenho injusta, porque se estaria comparando duas
+estruturas de dados, e não duas formas de executar o mesmo algoritmo.
+
+O hash da tabela é o mesmo MurmurHash3 sobre os bytes $o_1\,o_2\,o_3\,o_4\,L$,
+mas com uma \textbf{segunda semente} (padrão 1042; a dos filtros é 42), para
+que a posição na tabela não seja derivada do mesmo valor de hash que a posição
+no filtro F1.
+
+\subsubsection{D5: correção}
+
+\textbf{Escolha.} Um LPM exato e independente serve de gabarito: o resultado
+do ipBF tem de ser idêntico ao dele em 100\% das consultas. A forma de fazer
+isso está na Seção~\ref{sec:validacao}.
+
+\subsubsection{D6: contrato de saída}
+
+\textbf{Escolha.} Um \cod{uint32_t} por consulta: o next hop, ou
+\cod{NO_ROUTE = 0xFFFFFFFF} quando não há rota.
+
+\textbf{Motivo.} ASNs têm 32 bits, então um inteiro com sinal e o valor $-1$
+transbordaria para ASNs a partir de $2^{31}$. O ASN 4294967295 é reservado e
+nunca é uma origem real~\cite{rfc7300}. O valor 0 não serve de marcador, porque
+o script de extração emite origem 0 quando o caminho de ASes vem vazio.
+
+\subsubsection{D7: formato de cada posição da tabela}
+
+\textbf{Problema.} D4 não define o formato de uma posição (\emph{slot}).
+
+\textbf{Alternativas.} (a)~12 bytes: endereço, comprimento e next hop, três
+inteiros de 32 bits. (b)~16 bytes, com 4 de preenchimento, para que uma posição
+nunca atravesse a fronteira de um setor de 32 bytes da memória da GPU.
+(c)~Vetores separados de chaves e de valores.
+
+\textbf{Escolha: (a).} Comprimento igual a 0 marca posição vazia, já que
+nenhuma entrada real tem comprimento 0.
+
+\textbf{Motivo.} É o formato mais simples e o menor. As alternativas (b) e (c)
+são otimizações de layout, e o plano é avaliá-las na v2, onde o efeito pode ser
+medido, em vez de adotá-las por suposição.
+
+\subsubsection{D8: capacidade da tabela}
+
+\textbf{Alternativas.} (a)~Capacidade exata,
+$\lceil \text{entradas} / \alpha \rceil$, com posição $h \bmod$ capacidade.
+(b)~Capacidade arredondada para potência de dois, com máscara de bits no lugar
+do resto.
+
+\textbf{Escolha: (a)}, com fator de carga padrão $\alpha = 0{,}5$.
+
+\textbf{Motivo.} O fator de carga é um parâmetro de experimento. Com potência
+de dois, a ocupação real andaria em saltos e poderia ser até metade da pedida,
+e uma varredura de fator de carga não significaria o que diz. O custo da
+escolha é uma operação de resto por consulta à tabela.
+
+Pela análise clássica da sondagem linear~\cite{knuth}, o número médio de
+posições visitadas é aproximadamente
+$\tfrac{1}{2}\left(1 + \tfrac{1}{1-\alpha}\right)$ quando a chave existe e
+$\tfrac{1}{2}\left(1 + \tfrac{1}{(1-\alpha)^2}\right)$ quando não existe:
+1,5 e 2,5 para $\alpha = 0{,}5$, mas 10,5 e 200,5 para $\alpha = 0{,}95$.
+
+\subsection{Resumo: o que mudou em relação ao artigo}
+\label{sec:mudancas}
+
+A Tabela~\ref{tab:mudancas} reúne, num só lugar, tudo o que esta implementação
+faz de diferente do artigo original e o motivo de cada mudança. As mudanças são
+de três tipos: \textbf{correções} (o artigo está errado), \textbf{adições} (o
+artigo não define) e \textbf{escolhas de parâmetro} (o artigo não dá valores).
+Nenhuma delas altera a ideia central: oito filtros 3D testados em duas cadeias,
+com saída no primeiro ``não'', seguidos de uma tabela hash.
+
+\begin{table}[htbp]
+\centering
+\caption{Diferenças entre o artigo do ipBF e esta implementação.}
+\label{tab:mudancas}
+\small
+\begin{tabular}{p{2.5cm}p{3.6cm}p{4.0cm}p{4.3cm}}
+\toprule
+Aspecto & No artigo & Neste trabalho & Motivo \\
+\midrule
+\multicolumn{4}{l}{\textit{Correções}} \\
+Teste de bit & equação que dá ``sim'' com o bit desligado &
+  teste convencional, $(B \gg \rho) \;\&\; 1$ & erro na equação (E1) \\
+\midrule
+\multicolumn{4}{l}{\textit{Adições}} \\
+Tipo de busca & presença de um endereço exato &
+  \emph{longest prefix match}, por expansão dos prefixos para /8, /16, /24 e
+  /32 e até quatro rodadas por consulta &
+  uma tabela de rotas tem prefixos, não endereços (D1) \\
+Chave dos filtros & só os octetos &
+  octetos mais um byte com o comprimento &
+  sem ele, entradas de comprimentos diferentes com o mesmo endereço se
+  confundem (D2) \\
+Colisão na expansão & não existe &
+  fica o next hop do prefixo original mais longo &
+  é o que o LPM escolheria (D1) \\
+Tabela hash & ``on-chip'', sem detalhes &
+  sondagem linear em vetor plano, posição de 12 bytes, capacidade exata &
+  precisa existir para devolver o next hop; mesma estrutura na CPU e na GPU
+  (D4, D7, D8) \\
+Resposta sem rota & não definida & valor reservado \cod{0xFFFFFFFF} &
+  ASNs ocupam os 32 bits (D6) \\
+Verificação & nenhuma & gabarito exato independente e autoteste &
+  garantir que a resposta final está certa (D5) \\
+Avaliação & só análise teórica & medições com tabela BGP real &
+  o artigo não tem experimentos (E5) \\
+\midrule
+\multicolumn{4}{l}{\textit{Escolhas de parâmetro}} \\
+Hash & ``murmur'', tratado como hash de texto &
+  MurmurHash3 \cod{x86_32} sobre os bytes da chave &
+  mesma função na CPU e na GPU, sem formatar texto (D2) \\
+Dimensões $x$, $y$, $z$ & ``primos'', sem valores &
+  três primos ímpares, distintos e consecutivos, a partir de $c$ bits por
+  chave distinta &
+  primos iguais ou pares desperdiçam o filtro (D3) \\
+Sementes & não mencionadas & uma para os filtros, outra para a tabela &
+  posições independentes (D4) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Há ainda duas coisas que \textbf{não} foram mudadas de propósito, embora as
+medições mostrem que poderiam ser: os oito filtros são testados em todas as
+rodadas, mesmo quando a chave é constante, e a ordem dos testes é a do artigo.
+A v0 é a referência fiel; otimizações desse tipo ficam para as versões
+seguintes e serão registradas como desvios.
+
+\subsection{Estrutura do código}
+
+O código está dividido de modo que a parte usada na consulta seja compartilhada
+entre CPU e GPU (Tabela~\ref{tab:modulos}).
+
+\begin{table}[htbp]
+\centering
+\caption{Módulos do programa.}
+\label{tab:modulos}
+\begin{tabular}{llp{8.4cm}}
+\toprule
+Arquivo & Roda em & Conteúdo \\
+\midrule
+\cod{murmur3.cuh} & CPU e GPU & função de hash \\
+\cod{ipbf.cuh} & CPU e GPU & chaves dos filtros, índice 3D, teste de bit,
+  busca na tabela e a consulta de quatro rodadas \\
+\cod{ipbf_build.cuh} & CPU & expansão, dimensionamento, construção dos filtros
+  e da tabela, relatório \\
+\cod{lpm_ref.cuh} & CPU & gabarito: trie binária e força bruta \\
+\cod{selftest.cuh} & CPU & autoteste \\
+\cod{bench.cuh} & CPU & repetições, mediana, IQR e gravação do CSV \\
+\cod{io.cuh} & CPU & leitura dos prefixos e das consultas \\
+\cod{gpu.cuh} & CPU e GPU & v1: o kernel, a cópia do índice na placa e a medição das três etapas \\
+\cod{main.cu} & CPU & linha de comando, validação e medição \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As funções de \cod{murmur3.cuh} e \cod{ipbf.cuh} são marcadas como
+\cod{__host__ __device__}: o compilador gera a mesma função para a CPU e para
+a GPU. Elas só leem dados através de uma estrutura simples (\cod{IpbfView}),
+com dois ponteiros, as dimensões dos oito filtros, a capacidade da tabela e as
+duas sementes. Para a GPU basta trocar os ponteiros pelos endereços das cópias
+na memória da placa. Os oito filtros ficam num único vetor contíguo, cada um
+começando num deslocamento próprio.
+
+A versão serial é um laço simples sobre as consultas, chamando a função de
+consulta para cada IP.
+
+\subsection{A versão v1 em CUDA}
+\label{sec:v1}
+
+A v1 é a tradução mais direta possível da versão serial para a GPU. O nome
+``ingênuo'' significa que nenhuma decisão foi tomada pensando em desempenho;
+ela existe para ser o ponto de partida das otimizações e para mostrar quanto
+se ganha só por paralelizar.
+
+\subsubsection{Como funciona}
+
+\begin{enumerate}
+  \item Os filtros e a tabela são construídos na CPU, exatamente como na v0, e
+        copiados \textbf{uma única vez} para a memória global da placa.
+  \item Para cada lote, os IPs são copiados para a placa (etapa H2D), o kernel
+        é executado e os resultados são copiados de volta (etapa D2H).
+  \item O kernel usa \textbf{uma thread por consulta}. A thread calcula seu
+        índice no lote e, se o índice é válido, chama a função de consulta:
+\end{enumerate}
+
+\begin{verbatim}
+__global__ void lookup_kernel(const uint32_t* ips, int n,
+                              uint32_t* out, IpbfView view) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = ipbf_lookup(view, ips[i]);
+}
+\end{verbatim}
+
+A função \cod{ipbf_lookup} é a mesma da versão serial. Não existe uma segunda
+implementação do algoritmo: muda apenas a estrutura \cod{IpbfView}, cujos
+ponteiros passam a apontar para a memória da placa. Isso garante que as duas
+versões executam o mesmo hash, o mesmo cálculo de índices e a mesma busca na
+tabela, como exige a comparação.
+
+\subsubsection{Escolhas da v1 e o que fica para depois}
+
+A Tabela~\ref{tab:v1} lista as escolhas, todas as mais simples possíveis, e a
+versão que deve revisitar cada uma.
+
+\begin{table}[htbp]
+\centering
+\caption{Escolhas da v1.}
+\label{tab:v1}
+\begin{tabular}{p{4.2cm}p{5.6cm}p{4.2cm}}
+\toprule
+Aspecto & Escolha na v1 & Será revisto em \\
+\midrule
+Filtros e tabela & memória global, layout da v0 & v2 (layout), v3 (filtros
+  pequenos em memória rápida) \\
+Parâmetros dos filtros & dentro da estrutura passada ao kernel & v3
+  (\cod{__constant__}) \\
+Threads por bloco & 256 & v4 \\
+Memória do \emph{host} & paginável (\cod{std::vector} comum) & v5 (memória
+  fixada) \\
+Cópias e kernel & em sequência, no \emph{stream} padrão & v5 (\emph{streams}
+  sobrepostos) \\
+Saídas antecipadas & as mesmas da versão serial & v3 (divergência) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Validação da v1}
+
+O resultado do kernel é comparado com o gabarito, consulta por consulta, antes
+de qualquer medição, e o programa termina com erro se houver diferença. Além
+das duas cargas, a v1 foi validada com identificadores únicos, com parâmetros
+extremos, com 64, 256 e 1.024 threads por bloco e com lotes de 1, 255, 257 e
+10.000 consultas, que exercitam o último bloco incompleto. O
+\cod{compute-sanitizer} foi executado sobre um lote de 200.000 consultas e não
+apontou nenhum acesso inválido.
+
+Também aqui os testes foram testados: numa cópia do código, um erro de índice
+no kernel (ler o IP da thread vizinha) e um ponteiro de \emph{device} trocado
+(a tabela apontando para os filtros) foram ambos detectados pela validação.
+
+\subsubsection{Medição da v1}
+
+Cada repetição mede quatro tempos com eventos CUDA: H2D, kernel, D2H e o total
+das três etapas. Eventos são necessários porque a chamada de um kernel é
+assíncrona: ela retorna antes de o trabalho terminar, e um relógio de CPU em
+volta dela não mediria o kernel. A cópia única dos filtros e da tabela não
+entra em nenhum desses tempos, assim como a construção deles não entra no tempo
+da versão serial.
+
+Reportam-se duas vazões. A \textbf{do kernel} mostra a capacidade de
+processamento da placa. A \textbf{de ponta a ponta} inclui as cópias e é a
+usada para calcular o \emph{speedup}, porque a versão serial não precisa copiar
+nada. No arquivo de resultados, a coluna de vazão é sempre a de ponta a ponta.
+
+\subsubsection{Contadores dentro do kernel}
+\label{sec:contadores-gpu}
+
+A compilação com contadores tem um segundo kernel, instrumentado, que executa
+a mesma consulta. Todas as threads de um bloco contam numa única estrutura em
+memória compartilhada, com incrementos atômicos; quando o bloco termina, cada
+contador é somado uma vez ao total global. Esse kernel nunca é cronometrado.
+
+Além dos contadores que já existiam na CPU, ele mede a \textbf{divergência}:
+em cada etapa da consulta (cada um dos oito testes de filtro e a busca na
+tabela, em cada rodada), a primeira thread ativa de cada \emph{warp} registra
+quantas threads do \emph{warp} estão ativas naquele instante. A razão entre a
+soma dessas contagens e o número de \emph{warps} que executaram a etapa é o
+número médio de threads ativas, de um máximo de 32.
+
+O programa só aceita esses números depois de três conferências, e termina com
+erro se alguma falhar:
+
+\begin{enumerate}
+  \item o resultado do kernel instrumentado é idêntico ao gabarito;
+  \item todo contador que também existe na CPU tem exatamente o mesmo valor
+        nas duas (são as mesmas consultas e o mesmo código);
+  \item em cada etapa, as threads ativas somadas são iguais ao número de
+        consultas que chegaram àquela etapa. Isso só vale se todas as threads
+        ativas de um \emph{warp} estiverem na mesma rodada e no mesmo filtro,
+        que é a condição para a tabela de divergência por etapa fazer sentido.
+\end{enumerate}
+
+As três valeram em todas as 36 configurações medidas. O
+\cod{compute-sanitizer} não apontou erros no kernel instrumentado, e dois
+erros introduzidos de propósito (retirar a barreira antes da soma final, e
+deixar todas as threads registrarem o \emph{warp}) foram detectados pelas
+conferências 2 e 3.
+
+\subsection{As versões otimizadas (v2 a v5)}
+\label{sec:versoes}
+
+\subsubsection{Regras comuns}
+
+Duas decisões valem para todas as versões:
+
+\begin{itemize}
+  \item \textbf{D9: fidelidade ao artigo.} Toda versão testa os oito filtros em
+        todas as rodadas, na ordem do artigo (F1 a F4, depois R1 a R4), com
+        saída no primeiro ``não'', e só consulta a tabela quando os oito
+        passam. Nenhum teste é pulado, nem mesmo os que as medições mostraram
+        que nunca rejeitam. Uma otimização pode mudar onde os dados ficam,
+        como um índice é calculado e qual thread executa uma consulta, mas não
+        os testes pelos quais a consulta passa. Os contadores de software
+        tornam isso verificável: o kernel otimizado tem de produzir exatamente
+        os contadores da versão serial.
+  \item \textbf{D10: mesmos parâmetros.} Todas as versões são comparadas com
+        16 bits por item e fator de carga 0,5, a configuração em que a v1 foi
+        medida, para que cada \emph{speedup} venha apenas da mudança de
+        código. O experimento E3 mostrou que filtros menores são mais rápidos
+        nesta placa; isso é relatado como resultado de ajuste, à parte.
+\end{itemize}
+
+\subsubsection{Todas as versões no mesmo binário}
+
+As funções de consulta são gabaritos (\emph{templates}) parametrizados por um
+conjunto de marcas, uma por otimização. Cada marca é testada em tempo de
+compilação, de modo que uma versão é exatamente ``a base mais estas mudanças''.
+A versão serial e a v1 usam a base. Todas as versões ficam no mesmo programa e
+são escolhidas na linha de comando (\opt{gpu} seguido do nome), o que permite
+medi-las na mesma sessão.
+
+\subsubsection{O que cada versão faz}
+
+\begin{description}
+  \item[v2: leituras somente leitura.] As leituras dos filtros e da tabela
+        passam a usar \cod{__ldg}, que informa que o dado não será alterado.
+        Os ponteiros do kernel já eram \cod{const __restrict__}.
+  \item[v3a: memória rápida.] Os parâmetros da consulta (dimensões, sementes,
+        capacidade) e os dois filtros que cabem (F4, com 840 bytes, e R4, com
+        3 KB) vão para a memória constante. Os bits e o hash são os mesmos; só
+        muda o lugar. Como alternativa (experimento E8), F4 e R4 foram
+        copiados para a memória compartilhada de cada bloco. Os demais filtros
+        pequenos (F2, F3 e R3) têm de 165 a 376 KB e não cabem em nenhuma das
+        duas.
+  \item[v3b: resto sem divisão.] Cada teste de filtro calcula três restos por
+        um divisor conhecido só em tempo de execução. O resto $a \bmod d$ passa
+        a ser obtido com duas multiplicações, usando o recíproco
+        $m = \lfloor 2^{32}/d \rfloor$ calculado na construção:
+        $q = \lfloor a \cdot m / 2^{32} \rfloor$ e $r = a - q \cdot d$. O
+        quociente estimado é o verdadeiro ou um a menos, então $r$ está em
+        $[0, 2d)$ e uma subtração condicional o corrige. O autoteste confere a
+        igualdade com o operador de resto para todos os divisores que o
+        programa pode usar.
+  \item[v3c: compactação dentro do bloco.] Na v1 um \emph{warp} executa uma
+        etapa mesmo quando só uma ou duas de suas 32 threads ainda precisam
+        dela. Na v3c as threads de um bloco cooperam. Cada rodada tem duas
+        fases: o teste de F1 para as consultas ainda não resolvidas, e o
+        restante das cadeias e a tabela para as que passaram por F1. Antes de
+        cada fase, os números das consultas que continuam em jogo são gravados
+        numa lista em memória compartilhada, e as primeiras threads do bloco
+        pegam uma consulta cada. Cada consulta continua passando pelos mesmos
+        testes na mesma ordem; muda apenas a thread que a executa. É a redução
+        de divergência prevista na proposta.
+  \item[v4: tamanho do bloco.] Repetição do experimento E5 nos kernels da v3,
+        que usam memória compartilhada e, no caso da v3c, dependem do tamanho
+        do bloco.
+  \item[v5a: memória fixada.] Os vetores de consultas e de resultados no
+        \emph{host} passam a ser alocados como memória fixada
+        (\emph{page-locked}), que o driver copia diretamente, sem uma área
+        intermediária.
+  \item[v5b: \emph{streams}.] O lote é dividido em pedaços, e cada pedaço tem
+        sua cópia de entrada, seu kernel e sua cópia de saída enfileirados numa
+        de várias \emph{streams}, com cópias assíncronas, para que as cópias de
+        um pedaço ocorram enquanto o kernel processa outro. Como as etapas se
+        sobrepõem, mede-se apenas o tempo total, de relógio.
+\end{description}
+
+\subsubsection{Formato do slot}
+
+A comparação entre slots de 12 e de 16 bytes, adiada pela decisão D7, é feita
+com um segundo binário em que o slot tem 4 bytes de preenchimento. O layout é
+o mesmo para a CPU e a GPU dentro de cada binário (decisão D4). O critério foi
+fixado antes de medir: adotar 16 bytes só se o kernel ficar mais rápido que a
+variação entre rodadas, nas duas cargas.
+
+\subsubsection{Validação das versões}
+
+Cada versão passou pelas mesmas verificações da v1: comparação com o gabarito
+nas duas cargas, identificadores únicos, parâmetros extremos, vários tamanhos
+de bloco e de lote, \cod{compute-sanitizer}, e a conferência de que seus
+contadores são idênticos aos da CPU. Também foram introduzidos erros de
+propósito: um recíproco errado em uma unidade (v3b), uma barreira retirada e
+uma consulta rejeitada que não passa à rodada seguinte (v3c), e um pedaço com
+uma consulta a menos (v5b). Todos foram detectados.
+
+\subsubsection{Rodadas intercaladas}
+
+O tempo de kernel de uma mesma versão varia entre execuções do programa mais do
+que dentro de uma execução, e a placa muda de ritmo entre sessões. Para julgar
+efeitos pequenos, o conjunto de versões é medido três vezes na mesma sessão, em
+ordem intercalada, e um efeito menor que a diferença entre rodadas é relatado
+como ``sem efeito mensurável''.
+
+\subsubsection{O teto correto para o kernel}
+
+O teste de ambiente mede dois tetos: a largura de banda para acesso sequencial
+(SAXPY) e a taxa de leituras aleatórias de 8 bytes em vetores de 0,5 a 256 MiB.
+Como a consulta lê em posições determinadas por um hash, é o segundo que se
+aplica a ela.
+
+\subsection{Validação}
+\label{sec:validacao}
+
+A regra do projeto é que nenhuma versão é medida antes de ser validada. O
+programa aplica essa regra sozinho: ele compara todos os resultados com o
+gabarito e, se houver uma única diferença, mostra as primeiras, termina com
+erro e não mede nada.
+
+\subsubsection{Gabarito independente}
+
+O gabarito é uma \textbf{trie binária} construída com os prefixos
+\emph{originais}, sem expansão. Cada nível da árvore corresponde a um bit do
+endereço; um prefixo de comprimento $L$ é o nó alcançado depois de $L$ passos a
+partir da raiz. A consulta desce seguindo os bits do IP e guarda o último next
+hop encontrado, que pertence ao prefixo mais longo.
+
+O gabarito só é útil se não compartilhar os erros do que ele confere. Por isso
+ele não usa hash, nem filtros, nem expansão, nem a tabela, e o arquivo dele não
+inclui nenhum cabeçalho do ipBF. Como parte dos prefixos originais, um erro na
+expansão ou na regra de colisão aparece como divergência.
+
+Para conferir o próprio gabarito existe uma terceira implementação, a mais
+simples possível: \textbf{força bruta}, que percorre todos os prefixos e fica
+com o mais longo que cobre o IP. Ela é lenta demais para 10 milhões de
+consultas, mas confere a trie numa amostra.
+
+\subsubsection{Autoteste}
+
+O comando \cod{make selftest} roda 77.535 verificações que não dependem de
+arquivos de dados. Além dos vetores de teste do hash, da ordem dos bytes das
+chaves e da escolha dos primos, ele monta tabelas pequenas escritas à mão e
+compara, para cada consulta, as três implementações (ipBF, trie e força
+bruta). As consultas incluem o primeiro e o último endereço de cada prefixo, os
+endereços imediatamente fora dele, endereços com um octeto alterado e 4.000
+endereços pseudoaleatórios. Os cenários cobrem justamente o que as cargas
+sorteadas dificilmente exercitam:
+
+\begin{itemize}
+  \item prefixo dentro de outro com next hops diferentes, nas duas ordens de
+        arquivo (regra de colisão);
+  \item comprimentos /0, /7, /9, /25, /31 e /32, next hop 0 e um ASN acima de
+        $2^{31}$;
+  \item a confusão de octetos zerados descrita em D2;
+  \item tabela vazia e tabela com um único prefixo;
+  \item filtros saturados (uma palavra por filtro), em que quase toda chave
+        passa e a tabela decide sozinha;
+  \item tabela quase cheia (fator de carga 0,97), com uma sondagem que dá a
+        volta no fim do vetor;
+  \item o mesmo endereço armazenado nos quatro comprimentos, com next hops
+        diferentes.
+\end{itemize}
+
+\subsubsection{Validação com os dados reais}
+
+Com a tabela real, a comparação com o gabarito foi feita nas duas cargas, e
+repetida com três cuidados adicionais:
+
+\begin{itemize}
+  \item \textbf{Identificadores únicos} (opção \opt{unique-ids}). Prefixos
+        aninhados costumam ter o mesmo ASN de origem; nesse caso, casar com o
+        prefixo errado daria o next hop certo por coincidência. Trocando cada
+        next hop pelo índice do prefixo, ``idêntico'' passa a significar
+        ``casou com o prefixo certo''.
+  \item \textbf{Parâmetros extremos}: filtros minúsculos (0,5 e 2 bits por
+        item), tabela 95\% cheia e outras sementes. Falsos positivos e
+        sondagens longas só podem custar tempo, nunca mudar uma resposta.
+  \item \textbf{Conferência do gabarito} por força bruta em 2.000 consultas de
+        cada carga.
+\end{itemize}
+
+\subsubsection{Teste dos testes}
+
+Para saber se os testes realmente detectam erros, o código foi quebrado de
+propósito, numa cópia separada, de quatro maneiras:
+
+\begin{enumerate}
+  \item regra de colisão invertida (vence o prefixo original mais curto);
+  \item comparação na tabela olhando só o endereço, sem o comprimento;
+  \item laço dos filtros encerrado cedo, de modo que a tabela nunca é
+        consultada;
+  \item máscara da rodada deslocada em um octeto.
+\end{enumerate}
+
+Os erros 1, 3 e 4 foram detectados de imediato pelo autoteste, e o erro 1
+também pela validação com dados reais. O erro 2, porém, \textbf{passou
+despercebido} na primeira versão do autoteste: como o hash da tabela inclui o
+comprimento, duas entradas com o mesmo endereço e comprimentos diferentes
+raramente ficam na mesma sequência de sondagem. Foi então acrescentado o último
+cenário da lista acima (mesmo endereço em quatro comprimentos, filtros
+saturados e tabela quase cheia), que passou a detectar esse erro. Esse episódio
+mostra que ter um teste não basta; é preciso verificar que ele falha quando
+deveria.
+
+\subsection{Protocolo de medição}
+\label{sec:protocolo}
+
+\subsubsection{Tempo}
+
+\begin{itemize}
+  \item Os tempos vêm sempre do binário de \emph{release}. A versão serial é
+        medida com \cod{std::chrono::steady_clock}; os kernels serão medidos
+        com eventos CUDA (\cod{cudaEvent}).
+  \item O que é cronometrado na v0 é apenas o laço de consultas sobre o lote
+        inteiro. A carga dos arquivos, a construção dos filtros e da tabela e
+        a validação ficam fora.
+  \item Cada medição tem 3 execuções de aquecimento, descartadas, seguidas de
+        \textbf{30 repetições}. Reporta-se a \textbf{mediana} e o intervalo
+        interquartil (IQR). A mediana é usada porque não é distorcida por uma
+        execução isolada muito lenta.
+  \item A vazão é dada em milhões de consultas por segundo (Mlookups/s).
+\end{itemize}
+
+\subsubsection{Contadores de software}
+
+Como não há contadores de hardware (Seção~\ref{sec:ferramentas}), o
+comportamento da consulta é observado por contadores dentro do próprio código,
+ativos apenas na compilação com \cod{-DIPBF_STATS}:
+
+\begin{itemize}
+  \item quantas consultas chegaram a cada filtro, em cada rodada;
+  \item em que filtro cada cadeia parou, ou se passou pelos oito;
+  \item em que rodada cada consulta terminou;
+  \item quantas vezes os oito filtros disseram ``talvez'', quantas posições da
+        tabela foram lidas e quantas buscas foram confirmadas.
+\end{itemize}
+
+A \textbf{taxa de falsos positivos} é definida como a fração das vezes em que
+os oito filtros disseram ``talvez'' e a tabela respondeu que a chave não
+existe. O binário com contadores nunca é cronometrado, porque contar deixa o
+programa mais lento.
+
+\subsubsection{Registro dos resultados}
+
+Cada execução acrescenta linhas a um arquivo CSV em \cod{results/}, uma por
+repetição, com experimento, versão, carga, tamanho do lote, parâmetros, tempos,
+vazão, o \emph{commit} do código, a versão do driver e a data. Se o código tiver
+alterações não registradas no controle de versão, o identificador do
+\emph{commit} recebe o sufixo \cod{-dirty}, para que nenhum resultado seja
+atribuído a um código diferente do que o produziu.
+
+\subsubsection{Varreduras}
+
+As varreduras de parâmetros são feitas por um script (\cod{scripts/sweep.py})
+que executa o programa para cada ponto e registra os pontos concluídos. Se for
+interrompido, ele continua de onde parou. Ele se recusa a rodar com código não
+registrado no controle de versão, e mede as versões de um mesmo ponto uma logo
+depois da outra. Os valores que não cabem em uma linha por execução
+(contadores, tamanho de cada filtro, ocupação) vão para um segundo arquivo, em
+formato longo.
+
+O identificador de código gravado em cada linha é o do último \emph{commit}
+que alterou o código-fonte, de modo que uma varredura longa mantém um único
+identificador mesmo que a documentação seja atualizada no meio.
+
+\subsubsection{Modelo de bytes por consulta}
+
+Para o experimento E2 é preciso estimar quantos bytes cada consulta pede à
+memória. O modelo soma: 4 bytes para ler o IP e 4 para escrever o resultado;
+8 bytes por palavra de filtro lida; e 12 bytes por posição da tabela visitada.
+As médias de palavras e de posições vêm dos contadores de software. A largura
+de banda efetiva de um kernel será esse total dividido pelo tempo do kernel, a
+ser comparada com os 92 GB/s medidos para a placa.

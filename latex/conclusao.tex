@@ -1,0 +1,89 @@
+\section{Conclusão}
+\label{sec:conclusao}
+
+\subsection{O que foi feito}
+
+O ipBF foi implementado em uma versão serial e em oito variantes em CUDA,
+sobre uma tabela BGP real de 1,16 milhão de prefixos. Para chegar a uma
+implementação completa foi preciso corrigir erros do artigo original e
+preencher o que ele deixa em aberto, principalmente a passagem de busca por
+endereço exato para \emph{longest prefix match}, resolvida por expansão de
+prefixos. Todas as versões devolvem exatamente o resultado de um gabarito
+independente em 10 milhões de consultas de duas cargas, e os contadores de
+software mostram que todas executam os mesmos testes de filtro, na mesma ordem.
+
+\subsection{Resultados principais}
+
+\begin{enumerate}
+  \item \textbf{A paralelização dá quase todo o ganho.} O kernel mais simples,
+        com uma thread por consulta e tudo em memória global, é de 51 a 55
+        vezes mais rápido que a versão serial, de ponta a ponta. A versão final
+        chega a 61 a 65 vezes, e a 20 a 38 vezes sobre uma trie binária em CPU.
+  \item \textbf{O kernel é limitado por leituras aleatórias de memória.} A
+        placa faz cerca de 0,9 bilhão de leituras aleatórias por segundo fora
+        da cache, e o kernel ingênuo já usa de 82\% a 93\% disso. Por essa
+        razão as otimizações clássicas do kernel (leituras somente leitura,
+        memória constante, aritmética sem divisão, compactação para reduzir
+        divergência, tamanho de bloco) não mudam o tempo no tamanho real da
+        tabela, embora cheguem a dobrar a velocidade quando a tabela cabe na
+        cache.
+  \item \textbf{Só o que reduz leituras fora da cache acelera o kernel.}
+        Filtros menores que os de 16 bits por item são mais rápidos mesmo com
+        muito mais falsos positivos (até 2,2 vezes), e slots de 16 bytes na
+        tabela dão 3\%. Fora do kernel, a cópia com memória fixada reduz o
+        tempo de ponta a ponta em 17\%.
+  \item \textbf{O ipBF não é uma boa estrutura para CPU.} A trie simples usada
+        como gabarito é de 1,4 a 3,3 vezes mais rápida que o ipBF serial. O
+        ipBF se justifica na GPU, onde consultas independentes com poucos
+        acessos de leitura paralelizam bem.
+  \item \textbf{As afirmações do artigo não se sustentam como escritas.} Falsos
+        positivos são raros, mas não ``impraticáveis''; dos oito filtros, três
+        fazem a filtragem; e o filtro 3D com dimensões primas distintas é
+        equivalente a um Bloom filter comum do mesmo tamanho.
+\end{enumerate}
+
+\subsection{O que o processo ensinou}
+
+Duas interpretações feitas durante o trabalho estavam erradas, e foram as
+medições seguintes que mostraram isso.
+
+A primeira foi comparar o kernel com a largura de banda de acesso sequencial
+(92 GB/s) e concluir que a memória não era o limite. O padrão de acesso da
+consulta é aleatório, e o teto para esse padrão é três vezes menor.
+
+A segunda foi tratar o tempo do kernel como soma de uma parcela de contas e
+uma de memória, medidas separadamente, e prever a partir daí um ganho grande
+para a redução de contas e de divergência. A compactação reduziu as etapas
+executadas em 58\% e elevou as threads ativas por \emph{warp} de 33\% para
+80\%, com contadores idênticos aos da versão serial, e o tempo não caiu.
+
+As duas correções só foram possíveis porque cada versão foi validada e medida
+antes de se passar à seguinte, com contadores que permitem verificar o que o
+kernel de fato executa, e porque a previsão de cada otimização foi registrada
+antes da medição. Melhorar uma métrica intermediária não garante melhorar o
+tempo: é preciso identificar o gargalo real, e a forma mais segura de fazê-lo
+foi medir o limite do hardware com um programa mínimo.
+
+\subsection{Limitações}
+
+\begin{itemize}
+  \item As cargas de consulta são sintéticas. O acesso aos traços da CAIDA não
+        foi obtido, e tráfego real, com destinos repetidos, deve se
+        comportar melhor em relação à cache do que as duas cargas usadas.
+  \item O next hop é o ASN de origem, e todos os números vêm de um único
+        \emph{snapshot} da tabela BGP.
+  \item As medições foram feitas em um notebook cuja CPU e cuja GPU mudam de
+        desempenho entre sessões. As comparações foram feitas dentro de uma
+        mesma sessão, mas os valores absolutos variam em torno de 10\%.
+  \item Não há contadores de hardware nesta placa. As conclusões se apoiam em
+        tempos, contadores de software e \emph{benchmarks} mínimos.
+  \item A referência em CPU usa uma única thread.
+\end{itemize}
+
+\subsection{Trabalhos futuros}
+
+O caminho indicado pelos dados é reduzir as leituras fora da cache por
+consulta: escolher o número de bits por item pela medição em vez de fixá-lo,
+avaliar se os filtros que nunca rejeitam precisam ser consultados, e ordenar
+ou agrupar as consultas para que leituras repetidas caiam na cache. Vale
+também repetir as medições em uma placa com mais cache e com tráfego real.

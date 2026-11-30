@@ -1,0 +1,120 @@
+\section{Ambiente}
+\label{sec:ambiente}
+
+Todo o trabalho foi feito num único notebook. A Tabela~\ref{tab:ambiente}
+resume o hardware e o software. Várias escolhas do projeto são consequência
+direta dessas restrições, por isso elas são explicadas logo depois.
+
+\begin{table}[htbp]
+\centering
+\caption{Ambiente de desenvolvimento e medição.}
+\label{tab:ambiente}
+\begin{tabular}{lp{10.5cm}}
+\toprule
+Item & Valor \\
+\midrule
+GPU & NVIDIA GeForce GTX 1050 Ti (notebook), arquitetura Pascal,
+      \emph{compute capability} 6.1, 6 SMs, 4 GiB de memória,
+      cache L2 de 1 MiB, 48 KiB de memória compartilhada por bloco \\
+CPU & Intel Core i7-8750H, 2,20 GHz, 6 núcleos e 12 threads \\
+Memória & 8 GB no total; o WSL2 enxerga 3,8 GB \\
+Sistema & Windows com WSL2, Ubuntu 26.04 (glibc 2.43),
+          kernel 6.18 da Microsoft \\
+Driver NVIDIA & 582.78 (ramo R580, o último com suporte a Pascal) \\
+CUDA & 12.9 (\cod{nvcc} V12.9.86) \\
+Compilador de CPU & \cod{g++-14} (14.3.0), chamado pelo \cod{nvcc} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Restrições impostas pela GPU}
+
+\begin{itemize}
+  \item \textbf{Arquitetura Pascal.} Todo o código é compilado com
+        \cod{-gencode arch=compute_61,code=sm_61}. Recursos que só existem a
+        partir da \emph{compute capability} 7.0 não podem ser usados.
+  \item \textbf{CUDA 12.9.} A versão 13 do CUDA removeu o suporte a Pascal,
+        então a 12.9 é a última utilizável. Pelo mesmo motivo o driver fica no
+        ramo R580.
+  \item \textbf{Compilador.} O CUDA 12.9 não aceita o GCC 15, que é o padrão do
+        Ubuntu 26.04. Por isso o \cod{Makefile} usa o \cod{g++-14}. Além disso,
+        os cabeçalhos do CUDA precisaram de um ajuste para a glibc 2.41 ou mais
+        nova, aplicado pelo script \cod{scripts/patch_cuda_glibc.sh}.
+  \item \textbf{Memória.} Com 4 GiB na placa e menos de 4 GB no WSL, as
+        estruturas e os lotes de consulta precisam ser dimensionados com
+        cuidado. Na configuração padrão a tabela hash ocupa 106 MiB e os oito
+        filtros 28 MiB (Seção~\ref{sec:res-filtros}), o que cabe com folga.
+\end{itemize}
+
+\subsection{Ferramentas de medição disponíveis}
+\label{sec:ferramentas}
+
+A proposta original previa usar o Nsight Compute para ler contadores de
+hardware da GPU. Isso não é possível nesta máquina, e a metodologia teve de ser
+refeita. A Tabela~\ref{tab:ferramentas} mostra o que funciona.
+
+\begin{table}[htbp]
+\centering
+\caption{Estado das ferramentas de medição na GTX 1050 Ti.}
+\label{tab:ferramentas}
+\begin{tabular}{p{6.2cm}lp{5.6cm}}
+\toprule
+Ferramenta & Funciona? & Uso no projeto \\
+\midrule
+\cod{cudaEvent} no WSL & sim & todos os tempos de GPU \\
+\cod{std::chrono::steady_clock} no WSL & sim & tempos da versão serial \\
+\cod{compute-sanitizer} no WSL & sim & checagem de acessos inválidos nos kernels \\
+\cod{nvprof}, modo \emph{trace}, no Windows & sim & tempo por kernel e por
+  cópia, como conferência independente \\
+\cod{nvprof}, métricas de hardware, driver 582.78 & não & a interface de
+  contadores não lista nenhum evento para a placa \\
+Nsight Compute & não & abandonou o suporte a Pascal na versão 2020.1 \\
+Qualquer profiler dentro do WSL & não & só há suporte a partir de Volta \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A consequência é que \textbf{a análise não pode depender de contadores de
+hardware}. Cada pergunta de desempenho é respondida com experimentos de tempo e
+com contadores de software colocados dentro do próprio código de consulta
+(Seção~\ref{sec:protocolo}). Testar um driver do ramo R575, que talvez permita
+ler as métricas do \cod{nvprof}, ficou como item opcional.
+
+\subsection{Medidas de referência da placa}
+
+O teste de ambiente (\cod{make check}) mede dois limites da placa.
+
+O primeiro é a largura de banda para \textbf{acesso sequencial}, com um SAXPY:
+o valor teórico é de 112 GB/s e o medido foi de \textbf{92 GB/s} (82\%).
+
+O segundo é a taxa de \textbf{leituras aleatórias}: milhões de threads lendo 8
+bytes em posições pseudoaleatórias de um vetor. Com o vetor na cache a placa
+faz cerca de 10 bilhões de leituras por segundo; com vetores de 32 MiB ou mais,
+cerca de \textbf{0,9 bilhão por segundo}, o equivalente a 28 GB/s se cada
+leitura trouxer um setor de 32 bytes. Esse segundo \emph{benchmark} foi
+acrescentado durante o trabalho, quando ficou claro que o primeiro não
+representa o padrão de acesso da consulta, que lê em posições determinadas por
+um hash. É ele o teto que vale para os kernels (Seção~\ref{sec:res-teto}).
+
+Os dois valores mudam entre sessões, junto com o desempenho da placa: o teto de
+leituras aleatórias foi de 0,79 bilhão por segundo numa sessão e de 0,89 em
+outra, no mesmo dia.
+
+\subsection{Como o código é compilado}
+
+O projeto tem uma única unidade de tradução, \cod{src/main.cu}, compilada pelo
+\cod{nvcc}. Todo o resto está em cabeçalhos \cod{.cuh} com funções
+\cod{inline}. Há três variantes do binário:
+
+\begin{itemize}
+  \item \cod{make}: versão de \emph{release}, com \cod{-O3} tanto para o código
+        de GPU quanto para o de CPU. É a única usada para medir tempo.
+  \item \cod{make stats}: mesma coisa com \cod{-DIPBF_STATS}, que liga os
+        contadores de software. Nunca é cronometrada.
+  \item \cod{make debug}: \cod{-O0 -g -G}, para o \cod{compute-sanitizer}.
+\end{itemize}
+
+A versão serial roda em uma única thread de CPU. O mesmo código-fonte também
+compila com o MSVC no Windows, o que é necessário para o caminho de
+\emph{profiling} com \cod{nvprof}; isso foi verificado rodando o autoteste do
+programa nesse binário.

@@ -1,0 +1,14 @@
+Self-test
+  hash vectors, filter keys, remainders, prime chooser: ok
+  guide toy table                       4 prefixes ->     6 entries  ok
+  toy table, reversed order             4 prefixes ->     6 entries  ok
+  lengths /0 /7 /9 /25 /31 /32          8 prefixes ->   514 entries  ok
+  zero-octet aliasing                   1 prefixes ->     1 entries  ok
+  empty table                           0 prefixes ->     0 entries  ok
+  single /32                            1 prefixes ->     1 entries  ok
+  saturated filters (table decides)     8 prefixes ->   514 entries  ok
+  other seeds, c = 0.5                  8 prefixes ->   514 entries  ok
+  load factor 0.97, probe wraps         8 prefixes ->   514 entries  ok
+  same address at four lengths        800 prefixes ->   800 entries  ok
+  same address, default parameters    800 prefixes ->   800 entries  ok
+Self-test: 138049 checks, 0 failure(s)
