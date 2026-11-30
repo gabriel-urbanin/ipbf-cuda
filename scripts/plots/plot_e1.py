@@ -26,10 +26,13 @@ def main():
     fig, axes = panels(sharey=True)
     for ax, w in zip(axes[0], WORKLOADS):
         dw = d[d["workload"] == w]
-        for v, (color, marker, label) in VERSION_STYLE.items():
+        for v in ("v5a", "v1", "serial", "trie"):
+            color, marker, label = VERSION_STYLE[v]
+            if not (dw["version"] == v).any():
+                continue
             s = med_iqr(dw[dw["version"] == v], "batch_size", "ml_total")
             ax.fill_between(s.index, s["q1"], s["q3"], color=color, alpha=0.18, linewidth=0)
-            ax.plot(s.index, s["med"], color=color, marker=marker, label=label + (", ponta a ponta" if v == "v1" else ""))
+            ax.plot(s.index, s["med"], color=color, marker=marker, label=label + (", ponta a ponta" if v in ("v1", "v5a") else ""))
         k = med_iqr(dw[dw["version"] == "v1"], "batch_size", "ml_kernel")
         ax.plot(k.index, k["med"], color=BLUE, marker="o", markerfacecolor="white", linestyle="--", linewidth=1.4,
                 label="v1 (GPU), só o kernel")
@@ -43,19 +46,26 @@ def main():
 
     # --- speedup ---
     fig, axes = panels(sharey=True)
+    top = 0.0
     for ax, w in zip(axes[0], WORKLOADS):
         m = d[d["workload"] == w].groupby(["batch_size", "version"])["total_ms"].median().unstack()
+        final = "v5a" if "v5a" in m.columns else "v1"
         for ref, color, marker, label in (("serial", ORANGE, "s", "sobre o ipBF serial"), ("trie", AQUA, "^", "sobre a trie")):
-            sp = m[ref] / m["v1"]
-            ax.plot(sp.index, sp.values, color=color, marker=marker, label=label)
+            sp = m[ref] / m[final]
+            ax.plot(sp.index, sp.values, color=color, marker=marker, label=f"{final} {label}")
             ax.annotate(pt(sp.iloc[-1], 0) + "×", (sp.index[-1], sp.iloc[-1]), textcoords="offset points", xytext=(6, -3),
                         fontsize=8)
-        ax.set_ylim(0, None)
+            if final != "v1":
+                sp1 = m[ref] / m["v1"]
+                ax.plot(sp1.index, sp1.values, color=color, marker=marker, markerfacecolor="white", linestyle="--",
+                        linewidth=1.4, label=f"v1 {label}")
+        top = max(top, float((m["serial"] / m[final]).max()))
         batch_axis(ax, batches)
         ax.set_xlim(batches[0] * 0.7, batches[-1] * 2.2)
         ax.set_title(workload_title(w), loc="left")
-    axes[0][0].set_ylabel("Speedup da v1, ponta a ponta")
-    axes[0][0].legend(loc="upper left")
+    axes[0][0].set_ylabel("Speedup de ponta a ponta")
+    axes[0][0].set_ylim(0, top * 1.08)   # shared axis: set once
+    fig.legend(*axes[0][0].get_legend_handles_labels(), loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.17))
     save(fig, "e1_speedup")
 
     # --- E6: share of the end-to-end time ---

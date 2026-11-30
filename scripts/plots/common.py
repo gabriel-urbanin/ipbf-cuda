@@ -23,13 +23,19 @@ OUT = os.path.join(RESULTS, "plots")
 
 # Categorical slots, used in this order only.
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA, GREEN = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"
-SLOTS = [BLUE, ORANGE, AQUA, YELLOW, MAGENTA, GREEN]
+VIOLET, RED = "#6a4ce2", "#ec4647"
+SLOTS = [BLUE, ORANGE, AQUA, YELLOW, MAGENTA, GREEN, VIOLET, RED]
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 
-VERSION_STYLE = {   # entity -> (colour, marker, label)
+VERSION_STYLE = {   # entity -> (colour, marker, label); one fixed colour per version in every figure
     "v1": (BLUE, "o", "v1 (GPU)"),
     "serial": (ORANGE, "s", "ipBF serial"),
     "trie": (AQUA, "^", "trie"),
+    "v2": (YELLOW, "v", "v2"),
+    "v3a": (MAGENTA, "D", "v3a"),
+    "v3b": (GREEN, "P", "v3b"),
+    "v3c": (VIOLET, "X", "v3c"),
+    "v5a": (RED, "*", "v5a (GPU)"),
 }
 WORKLOADS = ["synthetic", "random"]
 FILTERS = ["F1", "F2", "F3", "F4", "R1", "R2", "R3", "R4"]
@@ -67,6 +73,13 @@ def pow10(v, _=None):
 
 def load(name):
     return pd.read_csv(os.path.join(RESULTS, name))
+
+
+def session_medians(df, by, col):
+    """Median of `col` per program run (one timestamp each), then median, min and max over the runs."""
+    runs = df.groupby(by + ["timestamp"])[col].median().reset_index()
+    g = runs.groupby(by)[col]
+    return pd.DataFrame({"med": g.median(), "lo": g.min(), "hi": g.max(), "runs": g.size()})
 
 
 def latest_session(df):

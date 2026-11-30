@@ -12,6 +12,7 @@ SEQUENTIAL = LinearSegmentedColormap.from_list("blue", ["#cce3fd", "#84b9f3", "#
 def main():
     style()
     f = load("e4_facts.csv")
+    f = f[f["git_commit"] == f.loc[f["timestamp"].idxmax(), "git_commit"]]   # latest session only
     g = f[f["version"] == "v1"]
 
     # --- exit level per round ---
