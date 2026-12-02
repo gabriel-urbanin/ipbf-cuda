@@ -6,6 +6,8 @@
 //   (default)      v0, serial ipBF on the CPU
 //   --gpu          v1, naive CUDA kernel (src/gpu.cuh)
 //   --time-truth   the ground-truth trie, as a CPU reference point
+//   --table-only   serial lookup without the filters (ablation baseline, decision D11);
+//                  its GPU counterpart is --gpu v1-table
 //
 // Usage: ./bin/ip_lookup <prefixes.txt> <queries.bin> [options]
 //        ./bin/ip_lookup --selftest
@@ -35,10 +37,12 @@ static std::string layout_label(const std::string& version) {
 // Serial ipBF (v0)
 // ---------------------------------------------------------------------------
 
+// FEAT is IPBF_BASE for the serial ipBF and IPBF_NOFILTER for the table-only baseline.
+template <unsigned FEAT>
 static void serial_lookup(const IpbfView& view, const std::vector<uint32_t>& ips,
                           std::vector<uint32_t>& out IPBF_STATS_PARAM) {
     const size_t n = ips.size();
-    for (size_t q = 0; q < n; ++q) out[q] = ipbf_lookup<IPBF_BASE>(view, ips[q] IPBF_STATS_ARG);
+    for (size_t q = 0; q < n; ++q) out[q] = ipbf_lookup<FEAT>(view, ips[q] IPBF_STATS_ARG);
 }
 
 #ifndef IPBF_STATS   // only the timed build uses it
@@ -90,6 +94,22 @@ static void print_stats(const LookupStats& st, size_t lookups, const char* who) 
     printf("  filter passes: %llu | table hits: %llu | false positives: %llu\n",
            static_cast<unsigned long long>(st.filter_passes), static_cast<unsigned long long>(st.table_hits),
            static_cast<unsigned long long>(false_pos));
+    uint64_t rounds_run = 0, table_lookups = 0, large_filter_reads = 0;
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        rounds_run += st.rounds_run[r];
+        table_lookups += st.table_lookups[r];
+        // F1, R1 and R2 are the filters that do not fit in the GPU's 1 MiB cache.
+        large_filter_reads += st.filters_tested[r][0] + st.filters_tested[r][4] + st.filters_tested[r][5];
+    }
+    printf("  rounds run: %llu (%.4f per lookup) | table searches: %llu (%.4f per lookup)\n",
+           static_cast<unsigned long long>(rounds_run), static_cast<double>(rounds_run) / n,
+           static_cast<unsigned long long>(table_lookups), static_cast<double>(table_lookups) / n);
+    printf("  table slots read per search: %.4f | memory sectors touched per search: %.4f\n",
+           table_lookups ? static_cast<double>(st.table_probes) / static_cast<double>(table_lookups) : 0.0,
+           table_lookups ? static_cast<double>(st.table_sectors) / static_cast<double>(table_lookups) : 0.0);
+    printf("  out-of-cache reads per lookup: %.4f large-filter words (F1, R1, R2) + %.4f table sectors = %.4f\n",
+           static_cast<double>(large_filter_reads) / n, static_cast<double>(st.table_sectors) / n,
+           static_cast<double>(large_filter_reads + st.table_sectors) / n);
     printf("  FP rate (false positives / filter passes): %.6f%%\n",
            st.filter_passes ? 100.0 * static_cast<double>(false_pos) / static_cast<double>(st.filter_passes) : 0.0);
     printf("  table probes: %llu (%.4f per lookup)\n", static_cast<unsigned long long>(st.table_probes),
@@ -121,6 +141,7 @@ struct Options {
     size_t prefix_sample = 1;     // keep one prefix in K (1 = all)
     std::string facts_csv;        // long-format companion file (counters, sizes, occupancy)
     bool time_truth = false;      // time the ground-truth trie instead of the serial ipBF
+    bool table_only = false;      // time the serial table-only baseline instead of the serial ipBF
     bool selftest = false;
     bool gpu = false;             // time a CUDA kernel instead of the serial ipBF
     std::string gpu_version = "v1";
@@ -149,8 +170,10 @@ static void usage(const char* prog) {
             "  --check-truth N     check the ground truth by brute force on N queries\n"
             "  --unique-ids        replace each next hop with its prefix index (stricter validation)\n"
             "  --time-truth        time the ground-truth trie instead of the serial ipBF (CSV version: trie)\n"
+            "  --table-only        time the serial lookup without the filters, an ablation baseline\n"
+            "                      (CSV version: serial-table); on the GPU use --gpu v1-table\n"
             "  --gpu [VERSION]     time a CUDA kernel instead of the serial ipBF: v1 (default), v2, v3a,\n"
-            "                      v3a-shared, v3b, v3c, v4, v5a, v5b. The CSV version column gets the same label.\n"
+            "                      v3a-shared, v3b, v3c, v4, v5a, v5b, or the table-only baseline v1-table. Same label in the CSV.\n"
             "  --threads-per-block N   threads per block for --gpu (default: the version's own, at most 1024)\n"
             "  --chunk N, --streams N  chunk size and stream count of the pipelined version v5b (2500000, 2)\n",
             prog, prog);
@@ -182,6 +205,7 @@ static Options parse_args(int argc, char** argv) {
         if (a == "--selftest") o.selftest = true;
         else if (a == "--unique-ids") o.unique_ids = true;
         else if (a == "--time-truth") o.time_truth = true;
+        else if (a == "--table-only") o.table_only = true;
         else if (a == "--gpu") {
             o.gpu = true;   // optional version label: --gpu v2
             if (i + 1 < argc && find_gpu_version(argv[i + 1])) o.gpu_version = argv[++i];
@@ -219,6 +243,10 @@ static Options parse_args(int argc, char** argv) {
     if (o.prefix_sample < 1) { fprintf(stderr, "--prefix-sample must be >= 1\n"); exit(1); }
     if (o.chunk < 1 || o.streams < 1 || o.streams > 64) { fprintf(stderr, "--chunk must be >= 1 and --streams 1..64\n"); exit(1); }
     if (o.gpu && o.time_truth) { fprintf(stderr, "--gpu and --time-truth are exclusive\n"); exit(1); }
+    if (o.table_only && (o.gpu || o.time_truth)) {
+        fprintf(stderr, "--table-only times the serial baseline; it cannot be combined with --gpu (use --gpu v1-table) or --time-truth\n");
+        exit(1);
+    }
     return o;
 }
 
@@ -231,8 +259,13 @@ static void write_counter_facts(FactsWriter& fw, const LookupStats& st, bool wit
         for (int f = 0; f <= IPBF_NUM_FILTERS; ++f) fw.write("exit_level", r, f, static_cast<double>(st.exit_level[r][f]));
     }
     for (int r = 0; r <= IPBF_NUM_ROUNDS; ++r) fw.write("rounds", r, -1, static_cast<double>(st.rounds[r]));
+    for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
+        fw.write("rounds_run", r, -1, static_cast<double>(st.rounds_run[r]));
+        fw.write("table_lookups", r, -1, static_cast<double>(st.table_lookups[r]));
+    }
     fw.write("filter_passes", -1, -1, static_cast<double>(st.filter_passes));
     fw.write("table_probes", -1, -1, static_cast<double>(st.table_probes));
+    if (!with_lanes) fw.write("table_sectors", -1, -1, static_cast<double>(st.table_sectors));   // counted on the CPU only
     fw.write("table_hits", -1, -1, static_cast<double>(st.table_hits));
     if (!with_lanes) return;
     for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
@@ -280,7 +313,7 @@ static int run_v1_stats(const Options& opt, const IpbfIndex& index, const std::v
     uint64_t lanes_total = 0, visits_total = 0;
     for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
         for (int s = 0; s < IPBF_NUM_STAGES; ++s) {
-            const uint64_t reached = s < IPBF_NUM_FILTERS ? g.filters_tested[r][s] : g.exit_level[r][IPBF_NUM_FILTERS];
+            const uint64_t reached = s < IPBF_NUM_FILTERS ? g.filters_tested[r][s] : g.table_lookups[r];
             if (g.active_lanes[r][s] != reached) lanes_consistent = false;
             lanes_total += g.active_lanes[r][s];
             visits_total += g.warp_visits[r][s];
@@ -412,6 +445,10 @@ static int run_v1(const Options& opt, const IpbfIndex& index, const std::vector<
                static_cast<double>(n) / (sk.median * 1e3), static_cast<double>(n) / (st.median * 1e3));
     }
 
+    if (version->table_only) {   // the filters are built but not read
+        row.bits_per_item = CsvRow::NA;
+        row.filter_bytes = 0;
+    }
     if (!opt.csv.empty()) {
         CsvWriter csv(opt.csv);
         row.version = run_label;
@@ -496,9 +533,9 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> out(queries.size());
 #ifdef IPBF_STATS
     LookupStats stats{};
-    serial_lookup(view, queries, out, &stats);
+    serial_lookup<IPBF_BASE>(view, queries, out, &stats);
 #else
-    serial_lookup(view, queries, out);
+    serial_lookup<IPBF_BASE>(view, queries, out);
 #endif
     size_t mismatches = 0, no_route = 0;
     for (size_t q = 0; q < queries.size(); ++q) {
@@ -517,6 +554,35 @@ int main(int argc, char** argv) {
     if (mismatches) {
         fprintf(stderr, "VALIDATION FAILED: %zu mismatch(es); nothing is measured\n", mismatches);
         return 1;
+    }
+
+    // 4b. Table-only baseline (decision D11), when it is the version being
+    // measured on the CPU or on the GPU: validated the same way.
+    const bool table_only = opt.table_only || (opt.gpu && find_gpu_version(opt.gpu_version)->table_only);
+#ifdef IPBF_STATS
+    LookupStats stats_table{};
+#endif
+    if (table_only) {
+#ifdef IPBF_STATS
+        serial_lookup<IPBF_NOFILTER>(view, queries, out, &stats_table);
+#else
+        serial_lookup<IPBF_NOFILTER>(view, queries, out);
+#endif
+        size_t bad = 0;
+        for (size_t q = 0; q < queries.size(); ++q) {
+            if (out[q] == truth[q]) continue;
+            if (++bad <= 10) {
+                const uint32_t ip = queries[q];
+                fprintf(stderr, "  mismatch at query %zu: %u.%u.%u.%u -> table-only %u, ground truth %u\n", q, ip >> 24,
+                        (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u, out[q], truth[q]);
+            }
+        }
+        printf("Validation: serial table-only vs ground truth: %zu / %zu identical (%.4f%%)\n", queries.size() - bad,
+               queries.size(), 100.0 * static_cast<double>(queries.size() - bad) / static_cast<double>(queries.size()));
+        if (bad) {
+            fprintf(stderr, "VALIDATION FAILED: %zu mismatch(es); nothing is measured\n", bad);
+            return 1;
+        }
     }
 
     CsvRow row;
@@ -549,10 +615,15 @@ int main(int argc, char** argv) {
 #ifdef IPBF_STATS
     // 5a. Instrumented build: counters only, never timings.
     print_stats(stats, queries.size(), "serial");
+    if (table_only) print_stats(stats_table, queries.size(), "serial-table");
     printf("Stats build: timings are not measured (use `make` for timing).\n");
     if (!opt.facts_csv.empty()) {
         FactsWriter fw(opt.facts_csv, row);
         write_counter_facts(fw, stats, false);
+        if (table_only) {
+            fw.set_version(layout_label("serial-table"));
+            write_counter_facts(fw, stats_table, false);
+        }
     }
     if (!opt.csv.empty()) {
         const uint64_t false_pos = stats.filter_passes - stats.table_hits;
@@ -560,7 +631,8 @@ int main(int argc, char** argv) {
         row.probes_per_lookup = static_cast<double>(stats.table_probes) / static_cast<double>(queries.size());
         CsvWriter(opt.csv).write(row);
     }
-    if (opt.gpu) return run_v1_stats(opt, index, queries, truth, stats, row);
+    // The GPU counters are checked against the CPU counters of the same variant.
+    if (opt.gpu) return run_v1_stats(opt, index, queries, truth, table_only ? stats_table : stats, row);
 #else
     // 5b. Release build: warm-ups, then timed repetitions (median and IQR).
     if (opt.gpu) return run_v1(opt, index, queries, truth, row);
@@ -573,11 +645,18 @@ int main(int argc, char** argv) {
         row.load_factor = CsvRow::NA;
         row.filter_bytes = 0;
     }
+    if (opt.table_only) {
+        row.version = layout_label("serial-table");   // the filters are built but not read
+        row.bits_per_item = CsvRow::NA;
+        row.filter_bytes = 0;
+    }
     const std::vector<double> ms = opt.time_truth
         ? time_repetitions([&] { trie_lookup_all(trie, queries, out); }, opt.warmup, opt.reps)
-        : time_repetitions([&] { serial_lookup(view, queries, out); }, opt.warmup, opt.reps);
+        : opt.table_only
+            ? time_repetitions([&] { serial_lookup<IPBF_NOFILTER>(view, queries, out); }, opt.warmup, opt.reps)
+            : time_repetitions([&] { serial_lookup<IPBF_BASE>(view, queries, out); }, opt.warmup, opt.reps);
     const TimingSummary ts = summarize(ms);
-    printf("%s: median", opt.time_truth ? "Ground-truth trie" : "Serial ipBF");
+    printf("%s: median", opt.time_truth ? "Ground-truth trie" : opt.table_only ? "Serial table-only" : "Serial ipBF");
     printf(" %.3f ms (IQR %.3f, min %.3f, max %.3f) over %d runs after %d warm-up(s)\n",
            ts.median, ts.iqr(), ts.min, ts.max, opt.reps, opt.warmup);
     printf("Throughput: %.3f Mlookups/s\n", static_cast<double>(queries.size()) / (ts.median * 1e3));

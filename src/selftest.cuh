@@ -253,6 +253,11 @@ inline void selftest_scenario(SelfTest& t, const char* name, const std::vector<P
         // The optimized arithmetic and load paths must give the baseline's answer (host side).
         const uint32_t o = selftest_lookup<IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD>(view, ip);
         t.expect(o == a, "%s: ip 0x%08X: optimized lookup %u, baseline %u", name, ip, o, a);
+        // The table-only baseline skips the filters and must still give the exact answer
+        // (the table alone decides), with either arithmetic.
+        const uint32_t tb = selftest_lookup<IPBF_NOFILTER>(view, ip);
+        const uint32_t tf = selftest_lookup<IPBF_NOFILTER | IPBF_FASTMOD>(view, ip);
+        t.expect(tb == b && tf == b, "%s: ip 0x%08X: table-only %u / %u, trie %u", name, ip, tb, tf, b);
     }
     printf("  %-34s %4zu prefixes -> %5zu entries  %s\n", name, prefixes.size(), entries.size(),
            t.failures == failures_before ? "ok" : "FAILED");

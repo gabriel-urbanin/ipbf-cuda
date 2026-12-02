@@ -10,6 +10,9 @@
     python3 scripts/sweep.py e3v           # every GPU version at every table size
     python3 scripts/sweep.py e5v           # block size on the v3 kernels
     python3 scripts/sweep.py e6p           # pipeline tuning for v5b (chunk size x streams)
+    python3 scripts/sweep.py e10           # table-only ablation: serial, serial-table, trie, v1, v1-table
+    python3 scripts/sweep.py e10s          # the same two GPU kernels at every table size
+    python3 scripts/sweep.py e10x          # the ablation again with 16-byte table slots
     python3 scripts/sweep.py all --dry-run # list every point and whether it is done
 
 The sweep is resumable: every finished point is logged in
@@ -155,6 +158,60 @@ def points_e5v(workloads):
             for w in workloads for v in ["v3b", "v3c"] for t in THREADS_PER_BLOCK]
 
 
+E10_GPU_ROUNDS = 3
+E10_CPU_ROUNDS = 2
+
+
+def points_e10(workloads):
+    """E10, table-only ablation: do the filters pay for themselves?
+
+    Serial ipBF, serial table-only, trie, GPU v1 and GPU table-only at the full
+    batch, in interleaved rounds of one session (the CPU rows take minutes
+    each, so they get two rounds and the GPU rows three), then the counters of
+    v1 and of the table-only lookup. The 16-byte-slot build is measured the same
+    way on the GPU, with its serial rows on a smaller batch.
+    """
+    out = []
+    for k in range(1, E10_GPU_ROUNDS + 1):
+        name = f"round={k}"
+        for w in workloads:
+            if k <= E10_CPU_ROUNDS:
+                out.append(point("e10", w, "serial", name, RELEASE, []))
+                out.append(point("e10", w, "serial-table", name, RELEASE, ["--table-only"]))
+                out.append(point("e10", w, "trie", name, RELEASE, ["--time-truth"]))
+            out.append(point("e10", w, "v1", name, RELEASE, ["--gpu", "v1"], facts=(k == 1)))
+            out.append(point("e10", w, "v1-table", name, RELEASE, ["--gpu", "v1-table"], facts=(k == 1)))
+    for w in workloads:
+        for v in ("v1", "v1-table"):
+            out.append(point("e10", w, f"counters-{v}", "default", STATS, ["--gpu", v], timed=False, facts=True))
+    return out
+
+
+def points_e10s(workloads):
+    """E10 size sweep: v1 against the table-only kernel as the routing table shrinks."""
+    out = []
+    for w in workloads:
+        for k in PREFIX_SAMPLES:
+            for v in ("v1", "v1-table"):
+                out.append(point("e10s", w, v, f"sample={k}", RELEASE, ["--prefix-sample", str(k), "--gpu", v], facts=True))
+    return out
+
+
+def points_e10x(workloads):
+    """E10 with 16-byte table slots (optional): same comparison on the slot16 build."""
+    out = []
+    lim = ["--limit", str(SERIAL_BATCH_IN_SIZE_SWEEPS)]
+    for k in range(1, E10_GPU_ROUNDS + 1):
+        name = f"s16/round={k}"
+        for w in workloads:
+            out.append(point("e10", w, "v1+s16", name, SLOT16, ["--gpu", "v1"]))
+            out.append(point("e10", w, "v1-table+s16", name, SLOT16, ["--gpu", "v1-table"]))
+            if k == 1:
+                out.append(point("e10", w, "serial+s16", name, SLOT16, lim))
+                out.append(point("e10", w, "serial-table+s16", name, SLOT16, lim + ["--table-only"]))
+    return out
+
+
 def points_e4(workloads):
     # v1 and, for the effect of compaction on divergence, v3c.
     return [point("e4", w, "counters" if v == "v1" else f"counters-{v}", "default", STATS, ["--gpu", v], timed=False, facts=True)
@@ -162,7 +219,8 @@ def points_e4(workloads):
 
 
 SWEEPS = {"e4": points_e4, "e5": points_e5, "e1": points_e1, "e3": points_e3, "e3b": points_e3b,
-          "versions": points_versions, "e3v": points_e3v, "e5v": points_e5v, "e6p": points_e6p}
+          "versions": points_versions, "e3v": points_e3v, "e5v": points_e5v, "e6p": points_e6p,
+          "e10": points_e10, "e10s": points_e10s, "e10x": points_e10x}
 
 
 def sh(cmd):

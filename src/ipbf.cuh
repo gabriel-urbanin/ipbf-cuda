@@ -9,8 +9,10 @@
 // The lookup functions are templates on a set of feature flags (FEAT). Each
 // flag switches on one optimization of the roadmap, decided at compile time,
 // so every version stays in the binary and a version is exactly "the baseline
-// plus these changes". None of them changes which tests a query goes through
-// (decision D9). The serial version and the v1 kernel use IPBF_BASE.
+// plus these changes". None of the optimization flags changes which tests a
+// query goes through (decision D9). The serial version and the v1 kernel use
+// IPBF_BASE. IPBF_NOFILTER is the one exception, and it is a baseline for
+// comparison, not a version of ipBF.
 #include <cstdint>
 #include "io.cuh"       // NO_ROUTE
 #include "murmur3.cuh"
@@ -22,6 +24,10 @@ constexpr unsigned IPBF_BASE    = 0u;  // v0 and v1
 constexpr unsigned IPBF_LDG     = 1u;  // v2: read-only loads (__ldg) for filter words and table slots
 constexpr unsigned IPBF_SMALL   = 2u;  // v3a: F4 and R4 are read from IpbfView::small when it is set
 constexpr unsigned IPBF_FASTMOD = 4u;  // v3b: remainders by multiplication instead of division
+// Not an optimization of ipBF but an ablation baseline (decision D11): the
+// filter tests are left out and every round probes the hash table directly.
+// It exists to measure what the filters cost or save; v1 to v5 never set it.
+constexpr unsigned IPBF_NOFILTER = 8u;
 
 // One 3D Bloom filter: x*y*z words of 64 bits, stored x-major starting at
 // word `offset` of the buffer that holds all eight filters. mx, my, mz are
@@ -74,6 +80,8 @@ struct LookupStats {
     uint64_t exit_level[IPBF_NUM_ROUNDS][IPBF_NUM_FILTERS + 1];  // rejected at filter f, or [8] = passed all
     uint64_t rounds[IPBF_NUM_ROUNDS + 1];                        // round that confirmed, or [4] = no route
     uint64_t filter_passes;                                      // rounds where all eight filters said yes
+    uint64_t rounds_run[IPBF_NUM_ROUNDS];                        // lookups that started each round
+    uint64_t table_lookups[IPBF_NUM_ROUNDS];                     // table searches made in each round
     uint64_t table_probes;                                       // slots read
     uint64_t table_hits;                                         // confirmed matches
     // Divergence, GPU only (stay zero on the CPU). At each stage of each round:
@@ -82,6 +90,11 @@ struct LookupStats {
     // number of active lanes, out of 32.
     uint64_t active_lanes[IPBF_NUM_ROUNDS][IPBF_NUM_STAGES];
     uint64_t warp_visits[IPBF_NUM_ROUNDS][IPBF_NUM_STAGES];
+    // CPU only (stays zero on the GPU): distinct 32-byte memory sectors touched
+    // by the table searches. It is a property of the lookups, not of where they
+    // run, and counting it inside the kernel changed how the compiler laid out
+    // the search loop, which changed the divergence being measured.
+    uint64_t table_sectors;
 };
 
 // On the GPU all threads of a block count into one LookupStats in shared
@@ -244,6 +257,33 @@ IPBF_HD inline uint32_t table_home(uint32_t addr, uint32_t len, uint32_t seed, u
     return table_hash(addr, len, seed) % capacity;
 }
 
+// Counts, in the instrumented CPU run, the 32-byte memory sectors that one
+// table search touches. Slots visited by linear probing are neighbours, so
+// several of them usually share a sector: sectors, not slots, are what the
+// memory system has to fetch. Only the bytes actually read are counted (len
+// always, addr when the length matches, next_hop on a hit). Host code only:
+// see LookupStats::table_sectors.
+#if defined(IPBF_STATS) && !defined(__CUDA_ARCH__)
+struct TableSectorSpan {
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    void touch(uint32_t slot, uint32_t byte) {
+        const uint32_t sector = (slot * static_cast<uint32_t>(sizeof(TableSlot)) + byte) / 32u;
+        if (sector < lo) lo = sector;
+        if (sector > hi) hi = sector;
+    }
+    // Adds the sectors seen so far to the counter and starts over (end of the
+    // search, or the probe wrapping around to slot 0).
+    void flush(LookupStats* st) {
+        if (lo <= hi) st->table_sectors += hi - lo + 1u;
+        lo = 0xFFFFFFFFu;
+        hi = 0;
+    }
+};
+#define IPBF_SECTOR(expr) (expr)
+#else
+#define IPBF_SECTOR(expr) ((void)0)
+#endif
+
 // Linear probing with wrap-around (D4). The table always has at least one
 // empty slot, so the walk ends. Returns true and the next hop on a match.
 template <unsigned FEAT>
@@ -251,16 +291,31 @@ IPBF_HD inline bool table_find(const IpbfView& v, uint32_t addr, uint32_t len,
                                uint32_t* next_hop IPBF_STATS_PARAM) {
     const uint32_t h = table_hash(addr, len, v.table_seed);
     uint32_t p = (FEAT & IPBF_FASTMOD) ? ipbf_fastmod(h, v.capacity, v.capacity_m) : h % v.capacity;
+#if defined(IPBF_STATS) && !defined(__CUDA_ARCH__)
+    TableSectorSpan span;
+#endif
     for (;;) {
         const uint32_t* slot = reinterpret_cast<const uint32_t*>(v.table + p);   // addr, len, next_hop
         const uint32_t slot_len = ipbf_load_u32<FEAT>(slot + 1);
         IPBF_COUNT(table_probes);
-        if (slot_len == 0u) return false;
-        if (slot_len == len && ipbf_load_u32<FEAT>(slot) == addr) {
-            *next_hop = ipbf_load_u32<FEAT>(slot + 2);
-            return true;
+        IPBF_SECTOR(span.touch(p, 4u));
+        if (slot_len == 0u) {
+            IPBF_SECTOR(span.flush(st));
+            return false;
         }
-        if (++p == v.capacity) p = 0u;
+        if (slot_len == len) {
+            IPBF_SECTOR(span.touch(p, 0u));
+            if (ipbf_load_u32<FEAT>(slot) == addr) {
+                *next_hop = ipbf_load_u32<FEAT>(slot + 2);
+                IPBF_SECTOR(span.touch(p, 8u));
+                IPBF_SECTOR(span.flush(st));
+                return true;
+            }
+        }
+        if (++p == v.capacity) {
+            p = 0u;
+            IPBF_SECTOR(span.flush(st));
+        }
     }
 }
 
@@ -282,22 +337,31 @@ IPBF_HD inline uint32_t ipbf_round_addr(uint32_t ip, int r) {
 // reverse chain R1..R4, stopping at the first "no". Only when all eight
 // filters say "yes" is the hash table probed; a table miss there is a filter
 // false positive and the next round runs.
+//
+// With IPBF_NOFILTER the filter chains are skipped and every round goes
+// straight to the table: same rounds, same keys, same table and table_find.
+// The answer is the same, because the table alone decides; a round is run
+// until the first table hit in both variants.
 template <unsigned FEAT>
 IPBF_HD inline uint32_t ipbf_lookup(const IpbfView& v, uint32_t ip IPBF_STATS_PARAM) {
     for (int r = 0; r < IPBF_NUM_ROUNDS; ++r) {
         const uint32_t len  = ipbf_round_len(r);
         const uint32_t addr = ipbf_round_addr(ip, r);
+        IPBF_COUNT(rounds_run[r]);
 
-        int f = 0;
-        for (; f < IPBF_NUM_FILTERS; ++f) {
-            IPBF_COUNT(filters_tested[r][f]);
-            IPBF_LANES(r, f);
-            if (!ipbf_filter_pass<FEAT>(v, addr, len, f)) break;
+        if (!(FEAT & IPBF_NOFILTER)) {
+            int f = 0;
+            for (; f < IPBF_NUM_FILTERS; ++f) {
+                IPBF_COUNT(filters_tested[r][f]);
+                IPBF_LANES(r, f);
+                if (!ipbf_filter_pass<FEAT>(v, addr, len, f)) break;
+            }
+            IPBF_COUNT(exit_level[r][f]);
+            if (f < IPBF_NUM_FILTERS) continue;
+            IPBF_COUNT(filter_passes);
         }
-        IPBF_COUNT(exit_level[r][f]);
-        if (f < IPBF_NUM_FILTERS) continue;
 
-        IPBF_COUNT(filter_passes);
+        IPBF_COUNT(table_lookups[r]);
         IPBF_LANES(r, IPBF_NUM_FILTERS);
         uint32_t next_hop;
         if (table_find<FEAT>(v, addr, len, &next_hop IPBF_STATS_ARG)) {

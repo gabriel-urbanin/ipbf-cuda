@@ -12,6 +12,8 @@
 //   v4          v3b at the block size chosen by the E5 sweep (256: block size made no difference)
 //   v5a         v4 + pinned host buffers
 //   v5b         v5a + the batch split into chunks and pipelined over several streams
+//   v1-table    ablation baseline, not an ipBF version (decision D11): v1 without the
+//               filter tests, every round probes the hash table directly
 //
 // v3c is kept for measurement but is not part of the later versions: it was slower.
 //
@@ -154,6 +156,7 @@ __global__ void lookup_kernel_compact(const uint32_t* __restrict__ ips, int n, u
         if (tid < count[0]) {
             const uint32_t q = r == 0 ? tid : live[tid];
             const uint32_t addr = ipbf_round_addr(ips[base + q], r);
+            IPBF_COUNT(rounds_run[r]);
             IPBF_COUNT(filters_tested[r][0]);
             IPBF_LANES(r, 0);
             if (ipbf_filter_pass<FEAT>(v, addr, len, 0)) {
@@ -179,6 +182,7 @@ __global__ void lookup_kernel_compact(const uint32_t* __restrict__ ips, int n, u
             bool resolved = false;
             if (f == IPBF_NUM_FILTERS) {
                 IPBF_COUNT(filter_passes);
+                IPBF_COUNT(table_lookups[r]);
                 IPBF_LANES(r, IPBF_NUM_FILTERS);
                 uint32_t next_hop;
                 if (table_find<FEAT>(v, addr, len, &next_hop IPBF_STATS_ARG)) {
@@ -212,7 +216,7 @@ __global__ void lookup_kernel_compact(const uint32_t* __restrict__ ips, int n, u
 // Versions
 // ---------------------------------------------------------------------------
 
-enum GpuKernel { K_V1, K_V2, K_V3A, K_V3A_SHARED, K_V3B, K_V3C };
+enum GpuKernel { K_V1, K_V2, K_V3A, K_V3A_SHARED, K_V3B, K_V3C, K_V1_TABLE };
 
 struct GpuVersion {
     const char* label;      // --gpu value and CSV version
@@ -220,20 +224,22 @@ struct GpuVersion {
     int         threads;    // default threads per block
     bool        pinned;     // host buffers allocated with cudaHostAlloc
     bool        pipeline;   // chunks over several streams with asynchronous copies
+    bool        table_only; // ablation baseline: no filter tests (IPBF_NOFILTER)
     const char* summary;
 };
 
 inline const GpuVersion* gpu_versions(int* count) {
     static const GpuVersion versions[] = {
-        {"v1", K_V1, 256, false, false, "naive: everything in global memory"},
-        {"v2", K_V2, 256, false, false, "v1 + read-only loads (__ldg)"},
-        {"v3a", K_V3A, 256, false, false, "v2 + parameters, F4 and R4 in constant memory"},
-        {"v3a-shared", K_V3A_SHARED, 256, false, false, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
-        {"v3b", K_V3B, 256, false, false, "v3a + remainders by multiplication"},
-        {"v3c", K_V3C, 256, false, false, "v3b + compaction of surviving queries inside each block (slower; not kept)"},
-        {"v4", K_V3B, 256, false, false, "v3b at the chosen block size (256, as before: block size made no difference)"},
-        {"v5a", K_V3B, 256, true, false, "v4 + pinned host buffers"},
-        {"v5b", K_V3B, 256, true, true, "v5a + chunks pipelined over several streams"},
+        {"v1", K_V1, 256, false, false, false, "naive: everything in global memory"},
+        {"v2", K_V2, 256, false, false, false, "v1 + read-only loads (__ldg)"},
+        {"v3a", K_V3A, 256, false, false, false, "v2 + parameters, F4 and R4 in constant memory"},
+        {"v3a-shared", K_V3A_SHARED, 256, false, false, false, "v2 + parameters in constant memory, F4 and R4 in shared memory"},
+        {"v3b", K_V3B, 256, false, false, false, "v3a + remainders by multiplication"},
+        {"v3c", K_V3C, 256, false, false, false, "v3b + compaction of surviving queries inside each block (slower; not kept)"},
+        {"v4", K_V3B, 256, false, false, false, "v3b at the chosen block size (256, as before: block size made no difference)"},
+        {"v5a", K_V3B, 256, true, false, false, "v4 + pinned host buffers"},
+        {"v5b", K_V3B, 256, true, true, false, "v5a + chunks pipelined over several streams"},
+        {"v1-table", K_V1_TABLE, 256, false, false, true, "ablation baseline: v1 without the filters, table probed in every round"},
     };
     *count = static_cast<int>(sizeof versions / sizeof versions[0]);
     return versions;
@@ -303,6 +309,7 @@ inline void gpu_kernel_dispatch(GpuKernel kernel, const DeviceIndex& index, int 
     switch (kernel) {
         case K_V1:         IPBF_DISPATCH(IPBF_BASE, PLACE_ARGS, 0) break;
         case K_V2:         IPBF_DISPATCH(IPBF_LDG, PLACE_ARGS, 0) break;
+        case K_V1_TABLE:   IPBF_DISPATCH(IPBF_NOFILTER, PLACE_ARGS, 0) break;
         case K_V3A:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_CONST, 0) break;
         case K_V3A_SHARED: IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL, PLACE_SHARED, index.small_bytes) break;
         case K_V3B:        IPBF_DISPATCH(IPBF_LDG | IPBF_SMALL | IPBF_FASTMOD, PLACE_CONST, 0) break;
