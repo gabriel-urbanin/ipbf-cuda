@@ -1,0 +1,25 @@
+Prefixes: 1160795 (from 1160795 lines) | Queries: 10000000 | workload: random
+Expansion (D1b): 1160795 prefixes -> 5688683 raw -> 4645551 unique entries (x4.00)
+  /8: 16 | /16: 33937 | /24: 4498066 | /32: 113532
+ipBF filters (target 16.00 bits/item, filter seed 42):
+  filter distinct keys     x     y     z        bytes  bits/item       fill   expected
+  F1           4645551   103   107   109      9610312      16.55    5.8665%    5.8635%
+  F2            179037    31    37    41       376216      16.81    5.7702%    5.7751%
+  F3             54312    23    29    31       165416      24.37    4.0239%    4.0211%
+  F4               259     3     5     7          840      25.95    3.7946%    3.7808%
+  R1           4645551   103   107   109      9610312      16.55    5.8668%    5.8635%
+  R2           4533593   103   107   109      9610312      16.96    5.7293%    5.7263%
+  R3             61576    23    29    31       165416      21.49    4.5476%    4.5465%
+  R4               541     5     7    11         3080      45.55    2.1672%    2.1717%
+  total filter bytes: 29541904 (28.17 MiB)
+Hash table (table seed 1042): 9291102 slots x 12 B = 111493224 bytes (106.33 MiB), load factor 0.5000
+  probes to find a stored key: average 1.500, maximum 47
+Ground truth: binary trie with 2518125 nodes
+Validation: serial ipBF vs ground truth: 10000000 / 10000000 identical (100.0000%) | no route: 2684629 (26.85%)
+Validation: serial table-only vs ground truth: 10000000 / 10000000 identical (100.0000%)
+GPU v1-table: ablation baseline: v1 without the filters, table probed in every round
+Theoretical occupancy: 8 block(s) of 256 threads per SM = 100% of 2048 thread slots
+Validation: GPU v1-table vs ground truth: 10000000 / 10000000 identical (100.0000%) | 256 threads per block
+GPU v1-table over 30 runs after 3 warm-up(s), median ms (IQR):
+  H2D 11.717 (2.049) | kernel 64.947 (0.198) | D2H 12.517 (2.649) | total 88.139 (2.578)
+Throughput: kernel 153.972 Mlookups/s | end to end 113.457 Mlookups/s

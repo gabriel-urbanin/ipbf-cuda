@@ -11,4 +11,4 @@ Self-test
   load factor 0.97, probe wraps         8 prefixes ->   514 entries  ok
   same address at four lengths        800 prefixes ->   800 entries  ok
   same address, default parameters    800 prefixes ->   800 entries  ok
-Self-test: 138049 checks, 0 failure(s)
+Self-test: 198562 checks, 0 failure(s)

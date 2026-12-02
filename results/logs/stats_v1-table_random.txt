@@ -1,0 +1,79 @@
+Prefixes: 1160795 (from 1160795 lines) | Queries: 10000000 | workload: random
+Expansion (D1b): 1160795 prefixes -> 5688683 raw -> 4645551 unique entries (x4.00)
+  /8: 16 | /16: 33937 | /24: 4498066 | /32: 113532
+ipBF filters (target 16.00 bits/item, filter seed 42):
+  filter distinct keys     x     y     z        bytes  bits/item       fill   expected
+  F1           4645551   103   107   109      9610312      16.55    5.8665%    5.8635%
+  F2            179037    31    37    41       376216      16.81    5.7702%    5.7751%
+  F3             54312    23    29    31       165416      24.37    4.0239%    4.0211%
+  F4               259     3     5     7          840      25.95    3.7946%    3.7808%
+  R1           4645551   103   107   109      9610312      16.55    5.8668%    5.8635%
+  R2           4533593   103   107   109      9610312      16.96    5.7293%    5.7263%
+  R3             61576    23    29    31       165416      21.49    4.5476%    4.5465%
+  R4               541     5     7    11         3080      45.55    2.1672%    2.1717%
+  total filter bytes: 29541904 (28.17 MiB)
+Hash table (table seed 1042): 9291102 slots x 12 B = 111493224 bytes (106.33 MiB), load factor 0.5000
+  probes to find a stored key: average 1.500, maximum 47
+Ground truth: binary trie with 2518125 nodes
+Validation: serial ipBF vs ground truth: 10000000 / 10000000 identical (100.0000%) | no route: 2684629 (26.85%)
+Validation: serial table-only vs ground truth: 10000000 / 10000000 identical (100.0000%)
+Software counters (-DIPBF_STATS), serial, 10000000 lookups
+  filters_tested: lookups that reached each filter, per round
+    round         F1         F2         F3         F4         R1         R2         R3         R4
+    /32     10000000     586518      37905      32239      32239       2160        384        281
+    /24      9999725    3103497    3103497    3103497    3103497    2706614    2683763    2682698
+    /16      7317366    4342774    4342774    4342774    4342774    4163844    4155109    4154517
+    /8       3162849     536485     536485     536485     536485     481867     478220     478220
+  exit_level: where the chains stopped, per round (last column = passed all eight)
+    round         F1         F2         F3         F4         R1         R2         R3         R4     passed
+    /32      9413482     548613       5666          0      30079       1776        103          3        278
+    /24      6896228          0          0          0     396883      22851       1065         10    2682688
+    /16      2974592          0          0          0     178930       8735        592          0    4154517
+    /8       2626364          0          0          0      54618       3647          0          0     478220
+  rounds: where each lookup ended
+    /32: 275 (0.00%)  /24: 2682359 (26.82%)  /16: 4154517 (41.55%)  /8: 478220 (4.78%)  no route: 2684629 (26.85%)
+  filter words read per lookup: 8.509
+  filter passes: 7315703 | table hits: 7315371 | false positives: 332
+  rounds run: 30479940 (3.0480 per lookup) | table searches: 7315703 (0.7316 per lookup)
+  table slots read per search: 1.1771 | memory sectors touched per search: 1.3125
+  out-of-cache reads per lookup: 4.5849 large-filter words (F1, R1, R2) + 0.9602 table sectors = 5.5452
+  FP rate (false positives / filter passes): 0.004538%
+  table probes: 8611236 (0.8611 per lookup)
+Software counters (-DIPBF_STATS), serial-table, 10000000 lookups
+  filters_tested: lookups that reached each filter, per round
+    round         F1         F2         F3         F4         R1         R2         R3         R4
+    /32            0          0          0          0          0          0          0          0
+    /24            0          0          0          0          0          0          0          0
+    /16            0          0          0          0          0          0          0          0
+    /8             0          0          0          0          0          0          0          0
+  exit_level: where the chains stopped, per round (last column = passed all eight)
+    round         F1         F2         F3         F4         R1         R2         R3         R4     passed
+    /32            0          0          0          0          0          0          0          0          0
+    /24            0          0          0          0          0          0          0          0          0
+    /16            0          0          0          0          0          0          0          0          0
+    /8             0          0          0          0          0          0          0          0          0
+  rounds: where each lookup ended
+    /32: 275 (0.00%)  /24: 2682359 (26.82%)  /16: 4154517 (41.55%)  /8: 478220 (4.78%)  no route: 2684629 (26.85%)
+  filter words read per lookup: 0.000
+  filter passes: 0 | table hits: 7315371 | false positives: 18446744073702236245
+  rounds run: 30479940 (3.0480 per lookup) | table searches: 30479940 (3.0480 per lookup)
+  table slots read per search: 2.2154 | memory sectors touched per search: 1.5304
+  out-of-cache reads per lookup: 0.0000 large-filter words (F1, R1, R2) + 4.6647 table sectors = 4.6647
+  FP rate (false positives / filter passes): 0.000000%
+  table probes: 67525004 (6.7525 per lookup)
+Stats build: timings are not measured (use `make` for timing).
+Validation: GPU v1-table (stats kernel) vs ground truth: 10000000 / 10000000 identical | 256 threads per block
+GPU counters vs CPU counters: identical
+Divergence (GPU): average active lanes per warp, of 32, at each stage
+    round      F1      F2      F3      F4      R1      R2      R3      R4   table
+    /32         -       -       -       -       -       -       -       -   32.00
+    /24         -       -       -       -       -       -       -       -    4.55
+    /16         -       -       -       -       -       -       -       -    1.77
+    /8          -       -       -       -       -       -       -       -    1.13
+  warp visits per stage (how many warps executed each stage)
+    /32         0       0       0       0       0       0       0       0  312500
+    /24         0       0       0       0       0       0       0       0 2197767
+    /16         0       0       0       0       0       0       0       0 4136485
+    /8          0       0       0       0       0       0       0       0 2808554
+  overall: 3.22 active lanes per warp visit (10.1% of 32)
+Lane attribution check (lanes per stage == lookups that reached it): consistent
