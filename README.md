@@ -97,6 +97,7 @@ make stats      # instrumented build with software counters (docs/MEASUREMENT.md
 | `v4` | v3b at the chosen block size | block size makes no difference |
 | `v5a` | pinned host buffers | 17% less end-to-end time: 61 to 65× the serial version |
 | `v5b` | chunks pipelined over streams | nothing over v5a |
+| `v1-table` | not an ipBF version: v1 without the filter tests (ablation, experiment E10) | kernel 1.95× faster than v1 on synthetic, equal on random; 3 to 4× slower with small tables |
 
 The kernel is bound by random memory reads, which is why only the copy optimization shows at full size; see `docs/MEASUREMENT.md` section 8.
 
@@ -117,6 +118,7 @@ The kernel is bound by random memory reads, which is why only the copy optimizat
 | `--chunk N`, `--streams N` | chunk size and stream count of the pipelined version `v5b` | 2500000, 2 |
 | `--prefix-sample K` | keep one prefix in K (smaller routing table, for the size sweeps) | 1 |
 | `--facts-csv PATH` | append counters, per-filter sizes and occupancy in long format | off |
+| `--table-only` | time the serial lookup without the filters, an ablation baseline (CSV version `serial-table`); its GPU counterpart is `--gpu v1-table` | off |
 | `--time-truth` | time the ground-truth trie instead of the serial ipBF (CSV version `trie`) | off |
 | `--selftest` | run the built-in tests and exit | |
 

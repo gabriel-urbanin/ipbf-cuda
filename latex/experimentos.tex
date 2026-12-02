@@ -36,6 +36,8 @@ E8 & Vale a pena colocar os filtros pequenos em memória rápida? & local de F4
      e R4: global, constante, compartilhada & feito \\
 E9 & Confirmação por hardware (opcional) & métricas do \cod{nvprof} &
      não realizado \\
+E10 & Os filtros se pagam? & consulta com e sem os testes de filtro, em CPU e
+     GPU; tamanho da tabela & feito \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -224,6 +226,81 @@ efeito. O \emph{benchmark} de leituras aleatórias foi acrescentado ao teste de
 ambiente quando ficou claro que a referência de largura de banda usada até
 então (SAXPY) não se aplicava ao padrão de acesso da consulta.
 
+\subsection{Experimento E10: consulta sem filtros}
+\label{sec:e10}
+
+\subsubsection{Pergunta}
+
+A campanha final mostrou que o kernel é limitado pelas leituras fora da cache e
+que boa parte delas vem dos próprios filtros: F1, R1 e R2 têm 9,6 MB cada,
+contra 1 MiB de cache L2, de modo que ler uma palavra de filtro custa
+aproximadamente o mesmo que ler uma posição da tabela. A hipótese do
+experimento é que uma consulta que dispensa os filtros e consulta a tabela hash
+diretamente faz menos leituras fora da cache por consulta e é, por isso, mais
+rápida nesta placa. A estimativa inicial era de cerca de uma leitura por
+rodada.
+
+\subsubsection{O que foi construído}
+
+Uma consulta \textbf{só com a tabela}: as mesmas quatro rodadas, a mesma chave
+(endereço, comprimento), a mesma tabela hash, a mesma função de busca e o mesmo
+layout de memória, sem nenhum teste de filtro. A primeira rodada encontrada na
+tabela é a resposta.
+
+Trata-se de uma \textbf{ablação}, e não de uma versão do ipBF: retira-se uma
+parte do algoritmo para medir quanto ela custa ou economiza. A decisão D9
+continua valendo para as versões v1 a v5. A decisão foi registrada como D11
+(1º de dezembro de 2026). No código é uma marca a mais na mesma função de
+consulta, compartilhada por CPU e GPU. Os rótulos nos resultados são
+\cod{serial-table} (CPU, opção \opt{table-only}) e \cod{v1-table} (GPU, opção
+\opt{gpu} \cod{v1-table}). A variante de GPU usa exatamente a configuração da
+v1: tudo em memória global, 256 threads por bloco, memória paginável. A única
+diferença em relação à v1 é a ausência dos filtros.
+
+\subsubsection{Validação}
+
+A consulta sem filtros passou pelas mesmas verificações das versões: autoteste
+(estendido para compará-la com a trie em todos os cenários), 100\% de
+resultados idênticos ao gabarito nas duas cargas, com ASNs e com
+identificadores únicos, \cod{compute-sanitizer} sem erros, e contadores de CPU
+e GPU idênticos.
+
+Uma verificação adicional confirma que o experimento compara o que pretende:
+as duas consultas executam \textbf{exatamente o mesmo número de rodadas}
+(20.102.068 na carga \texttt{synthetic} e 30.479.940 na \texttt{random}),
+porque nas duas uma rodada só é executada se as anteriores não encontraram a
+chave na tabela.
+
+\subsubsection{Medições}
+
+Numa única sessão, com o protocolo de sempre (\emph{commit} \cod{9c14cc7}):
+
+\begin{itemize}
+  \item comparação principal com $10^7$ consultas: ipBF serial, serial sem
+        filtros e trie em duas rodadas intercaladas; v1 e \cod{v1-table} em
+        três (\cod{e10.csv});
+  \item contadores das duas consultas, em CPU e GPU (\cod{e10_facts.csv});
+  \item varredura do tamanho da tabela, com v1 e \cod{v1-table}
+        (\cod{e10s.csv});
+  \item a mesma comparação de GPU com slots de 16 bytes.
+\end{itemize}
+
+Dois contadores foram acrescentados: o número de rodadas iniciadas e o número
+de buscas na tabela, por rodada. Um terceiro conta os \textbf{setores de
+memória de 32 bytes} tocados pelas buscas na tabela, considerando apenas os
+bytes realmente lidos. Ele existe porque as posições visitadas numa sondagem
+linear são vizinhas e várias cabem no mesmo setor: o que a memória precisa
+buscar são setores, e não posições.
+
+Esse terceiro contador é calculado \textbf{apenas na CPU}. Na primeira
+tentativa ele estava dentro do kernel, e sua presença alterou a medida de
+divergência: com ele, o kernel sem filtros tinha em média 24 threads ativas
+por \emph{warp} na carga \texttt{random}; sem ele, 3,2, com as mesmas consultas
+e os mesmos demais contadores. O código adicional mudava a forma como o
+compilador organizava o laço de busca. Como o número de setores é uma
+propriedade das consultas, e não de onde elas rodam, a contagem na CPU dá o
+mesmo valor sem interferir no kernel.
+
 \subsection{Como reproduzir}
 
 \begingroup\small
@@ -267,6 +344,11 @@ python3 scripts/sweep.py e6p
 python3 scripts/sweep.py e1
 python3 scripts/sweep.py e4
 make plots
+
+# E10: consulta sem filtros
+python3 scripts/sweep.py e10
+python3 scripts/sweep.py e10s
+python3 scripts/sweep.py e10x
 
 # uma versao especifica, por exemplo a final
 ./bin/ip_lookup data/processed/prefixes.txt data/processed/queries.bin \

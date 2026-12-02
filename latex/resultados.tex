@@ -1381,6 +1381,210 @@ da paralelização em si: a v1 já é de 51 a 55 vezes mais rápida que a serial
 todas as otimizações juntas acrescentam um fator de 1,2, inteiramente devido à
 cópia com memória fixada.
 
+\subsection{Consulta sem filtros (E10)}
+\label{sec:res-e10}
+
+Esta seção traz o resultado do experimento descrito na Seção~\ref{sec:e10}
+(\emph{commit} \cod{9c14cc7}, uma única sessão). Os números de v1 e das versões
+em CPU foram medidos de novo nessa sessão e não devem ser misturados com os das
+tabelas anteriores.
+
+\subsubsection{Leituras por consulta}
+
+\begin{table}[htbp]
+\centering
+\caption{Trabalho por consulta com e sem filtros, medido pelos contadores.
+``Leituras fora da cache'' soma as palavras lidas dos três filtros grandes (F1,
+R1 e R2) e os setores de 32 bytes tocados na tabela.}
+\label{tab:e10-leituras}
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+Por consulta & Com filtros & Sem filtros & Com filtros & Sem filtros \\
+\midrule
+Rodadas executadas              & 2,01 & 2,01 & 3,05 & 3,05 \\
+Buscas na tabela                & 1,00 & 2,01 & 0,73 & 3,05 \\
+Posições da tabela lidas        & 1,49 & 4,02 & 0,86 & 6,75 \\
+Setores da tabela tocados       & 1,43 & 3,01 & 0,96 & 4,66 \\
+Palavras de F1, R1 e R2 lidas   & 4,01 & 0    & 4,58 & 0 \\
+\midrule
+Leituras fora da cache          & 5,45 & 3,01 & 5,55 & 4,66 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A consulta sem filtros faz menos leituras fora da cache nas duas cargas, mas a
+redução é muito diferente: 45\% na carga \texttt{synthetic} e 16\% na
+\texttt{random}.
+
+A estimativa inicial, de cerca de uma leitura por rodada, era otimista. Cada
+busca na tabela lê de 2,0 a 2,2 posições e toca 1,5 setor, porque sem filtros a
+maioria das buscas não encontra a chave, e uma busca malsucedida com fator de
+carga 0,5 percorre em média 2,5 posições.
+
+\subsubsection{Tempo no tamanho real}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e10_tempo.pdf}
+\caption{Tempo de ponta a ponta da v1 e da consulta sem filtros na GPU, com 10 milhões de consultas. O número dentro da barra é o tempo de kernel.}
+\label{fig:e10-tempo}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Comparação principal do E10, com 10 milhões de consultas. Mediana
+entre as rodadas (duas para as versões em CPU, três para as de GPU), em ms.}
+\label{tab:e10}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+ & \multicolumn{4}{c}{\texttt{synthetic}} & \multicolumn{4}{c}{\texttt{random}} \\
+Versão & Kernel & H2D & D2H & Total & Kernel & H2D & D2H & Total \\
+\midrule
+ipBF serial        & --   & --   & --   & 5.522 & --   & --   & --   & 4.979 \\
+Serial sem filtros & --   & --   & --   & 1.390 & --   & --   & --   & 2.314 \\
+Trie               & --   & --   & --   & 3.336 & --   & --   & --   & 1.446 \\
+v1 (com filtros)   & 75,8 & 11,8 & 12,3 & 99,9  & 65,9 & 11,7 & 12,7 & 90,3 \\
+GPU sem filtros    & 38,9 & 11,8 & 12,9 & 65,0  & 64,8 & 11,3 & 11,9 & 87,2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{\emph{Speedup} de ponta a ponta das duas variantes de GPU, calculado
+com as medianas da Tabela~\ref{tab:e10}.}
+\label{tab:e10-speedup}
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+Sobre & v1 & Sem filtros & v1 & Sem filtros \\
+\midrule
+ipBF serial        & 55,3 & 84,9 & 55,1 & 57,1 \\
+Serial sem filtros & 13,9 & 21,4 & 25,6 & 26,5 \\
+Trie               & 33,4 & 51,3 & 16,0 & 16,6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Na carga \texttt{synthetic} a hipótese se confirma.} O kernel
+        sem filtros leva 38,9 ms contra 75,8 ms da v1, 1,95 vez mais rápido, e
+        o tempo de ponta a ponta cai 35\%. A redução no tempo de kernel (49\%)
+        acompanha a redução nas leituras fora da cache (45\%).
+  \item \textbf{Na carga \texttt{random} a hipótese não se confirma na
+        prática.} O kernel passa de 65,9 para 64,8 ms, 1,7\% mais rápido. A
+        diferença é maior que a variação entre rodadas (0,2\%), portanto real,
+        mas desprezível, e bem menor que os 16\% de redução nas leituras.
+  \item \textbf{Na CPU os filtros custam mais do que economizam.} A versão
+        serial sem filtros é 4,0 vezes mais rápida que o ipBF serial na carga
+        \texttt{synthetic} e 2,2 vezes na \texttt{random}. Na
+        \texttt{synthetic} ela supera também a trie, por 2,4 vezes; na
+        \texttt{random} a trie continua 1,6 vez mais rápida.
+\end{itemize}
+
+A diferença entre as cargas vem do tipo de rodada que cada uma executa. Na
+\texttt{synthetic} quase toda consulta encontra a rota na segunda rodada: com
+filtros, isso custa F1 na rodada /32 e depois F1, R1, R2 e a tabela na /24; sem
+filtros, são duas buscas na tabela. Na \texttt{random} as consultas executam
+três rodadas em média, a maioria sem encontrar nada, e é aí que o filtro rende
+mais: uma rejeição por F1 custa uma leitura, e uma busca malsucedida na tabela
+custa um setor e meio.
+
+Em relação ao teto de leituras aleatórias da sessão (0,89 bilhão por segundo),
+a v1 faz 0,72 e 0,84 bilhão de leituras fora da cache por segundo nas cargas
+\texttt{synthetic} e \texttt{random}, e a consulta sem filtros 0,78 e 0,72. As
+duas trabalham entre 81\% e 95\% do teto. Na carga \texttt{random} a consulta
+sem filtros fica mais longe do teto que a v1, o que consome boa parte da
+vantagem que as leituras a menos lhe dariam. A causa não foi verificada; a
+divergência, discutida abaixo, é a explicação mais provável.
+
+Uma das três rodadas da v1 na carga \texttt{synthetic} teve os tempos de cópia
+perturbados por outra atividade na máquina (62,8 ms de H2D em vez de 11,7). O
+tempo de kernel dessa rodada foi normal, e a mediana entre as rodadas não é
+afetada.
+
+\subsubsection{O cruzamento conforme o tamanho da tabela}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/e10s_tamanho.pdf}
+\caption{Tempo de kernel da v1 e da consulta sem filtros em função da memória total ocupada por filtros e tabela.}
+\label{fig:e10s}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Tempo de kernel (ms) com e sem filtros conforme o tamanho da tabela de
+rotas.}
+\label{tab:e10s}
+\begin{tabular}{rrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{\texttt{synthetic}} & \multicolumn{2}{c}{\texttt{random}} \\
+Entradas & Memória (MiB) & v1 & Sem filtros & v1 & Sem filtros \\
+\midrule
+5.363     & 0,20  & 13,1 & 52,5 & 12,6 & 52,4 \\
+23.392    & 0,79  & 17,2 & 53,4 & 16,5 & 52,9 \\
+89.460    & 2,95  & 21,0 & 69,0 & 19,6 & 70,9 \\
+356.398   & 10,8  & 26,9 & 74,4 & 25,5 & 77,4 \\
+1.378.981 & 39,9  & 47,9 & 65,7 & 42,2 & 76,3 \\
+4.645.551 & 134,5 & 75,9 & 38,9 & 66,0 & 65,0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Existe um cruzamento, e ele ocorre só no tamanho real. Com tabelas pequenas, a
+v1 é de três a quatro vezes mais rápida que a consulta sem filtros. É o regime
+para o qual o Bloom filter foi concebido: o filtro cabe na cache, uma rejeição
+custa quase nada e encerra a rodada. À medida que a estrutura cresce, o tempo
+da v1 sobe, e no tamanho real as curvas se cruzam (carga \texttt{synthetic}) ou
+se encontram (carga \texttt{random}).
+
+O tempo da consulta sem filtros com tabelas pequenas é alto, mais de 50 ms com
+a estrutura inteira na cache, e ele ainda sobe em tamanhos intermediários antes
+de cair. Esse comportamento não foi investigado. A explicação mais provável é a
+divergência: no kernel instrumentado, a consulta sem filtros mantém em média
+apenas 7,6 threads ativas por \emph{warp} na carga \texttt{synthetic} e 3,2 na
+\texttt{random} (contra 22,3 e 10,7 na v1), porque as threads saem do laço de
+busca depois de números diferentes de posições e seguem para a rodada seguinte
+separadas. Com tudo na cache o kernel é limitado pelas contas, e a divergência
+pesa; no tamanho real, em que o limite é a memória, ela pesa menos.
+
+Esse número de threads ativas deve ser lido com cuidado. Como relatado na
+Seção~\ref{sec:e10}, uma pequena mudança no código do laço de busca o levou de
+3,2 para 24 na carga \texttt{random}, com as mesmas consultas. Ele descreve o
+kernel instrumentado; para o kernel cronometrado é uma indicação, e não uma
+medida.
+
+\subsubsection{Slots de 16 bytes}
+
+Com slots de 16 bytes o kernel sem filtros leva 38,5 ms na carga
+\texttt{synthetic} e 65,0 ms na \texttt{random}, contra 38,9 e 64,8 ms com
+slots de 12 bytes: nenhum ganho, embora todas as suas leituras sejam na tabela.
+Na mesma sessão a v1 repetiu o ganho de cerca de 3\% visto antes (73,3 e 64,3
+ms). A razão dessa diferença não foi investigada.
+
+\subsubsection{O que o experimento mostra}
+
+\begin{itemize}
+  \item A hipótese valia em parte. Consultar a tabela diretamente faz menos
+        leituras fora da cache nas duas cargas; isso se traduz em um kernel
+        duas vezes mais rápido quando as consultas encontram a rota cedo, e em
+        nenhum ganho relevante quando a maioria das rodadas termina sem rota.
+  \item A premissa de uma leitura por rodada estava errada, e foi corrigida por
+        um contador antes da medição de tempo: são 1,5 setor por busca.
+  \item Com a tabela e os parâmetros deste trabalho, e nesta placa, os filtros
+        do ipBF não se pagam: na GPU empatam ou perdem, e na CPU perdem sempre.
+        Com tabelas pequenas a conclusão se inverte, e o filtro é de três a
+        quatro vezes mais rápido.
+  \item O resultado é coerente com o do experimento E3: o que decide é se o
+        filtro cabe na cache. Filtros menores que os de 16 bits por item
+        deslocariam o ponto de cruzamento, o que não foi medido aqui.
+\end{itemize}
+
+O ipBF fiel ao artigo continua sendo o objeto do trabalho, e os resultados das
+versões v1 a v5 não mudam. Este experimento responde a uma pergunta sobre ele.
+
 \subsection{O que a v0 ensina para as versões em GPU}
 
 \begin{itemize}

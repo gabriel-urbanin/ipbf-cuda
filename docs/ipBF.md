@@ -97,6 +97,9 @@ As described, ipBF tests **membership of an exact address** and does not define 
 **D10. Parameter setting for version comparisons.**
 - [x] All versions are compared at 16 bits per item and load factor 0.5, the setting v1 was measured at, so that every speedup comes from the code change alone. Experiment E3 showed that smaller filters are faster on this GPU (2 bits per item: 18 to 25% faster kernel with 0.4 to 3% false positives); that is reported as a separate tuning result, not folded into the versions.
 
+**D11. Table-only baseline.**
+- [x] Decided by the author on 2026-12-01: a lookup that skips the filter tests and probes the hash table directly in every round exists as an **ablation baseline**, to measure what the filters cost or save. Same four rounds, same key `(address, length)`, same table, `table_find` and memory layout; the first round found in the table is the answer. It is not an ipBF version: D9 stays in force for v1 to v5, which still test all eight filters. Labels: `serial-table` on the CPU (`--table-only`) and `v1-table` on the GPU (`--gpu v1-table`, v1's placement and block size). In the code it is the `IPBF_NOFILTER` flag of `ipbf_lookup`. Result in `docs/MEASUREMENT.md` section 9.
+
 ### 4.1 Implementation notes (v0)
 
 Choices made inside the freedom that D2 and D3 leave. They are fixed in `src/ipbf.cuh` and `src/ipbf_build.cuh`.

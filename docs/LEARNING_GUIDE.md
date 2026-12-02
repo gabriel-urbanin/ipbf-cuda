@@ -6,7 +6,7 @@ Este guia explica, sem pressa, tudo o que você precisa saber para entender a ve
 
 Os termos técnicos ficam em inglês (*hash*, *next hop*, *prefix*, *false positive*), porque é assim que aparecem no código e nos outros documentos. A especificação formal continua em [ipBF.md](ipBF.md). Este guia é a versão "conversada" dela.
 
-**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU, a seção 13 mostra o que as medições dela ensinam, e a seção 14 conta o que aconteceu com cada otimização. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
+**Como ler:** as seções 1 a 4 são a base. As seções 5 a 8 são o algoritmo. As seções 9 a 11 falam de validação, medição e do código. A seção 12 explica a versão em GPU, a seção 13 mostra o que as medições dela ensinam, a seção 14 conta o que aconteceu com cada otimização, e a seção 15 mostra o que acontece sem os filtros. No fim há um glossário e perguntas de revisão com resposta. Leitura completa: cerca de uma hora.
 
 ---
 
@@ -1190,11 +1190,109 @@ Uma observação sobre as medições: a própria GPU muda de ritmo entre sessõe
 
 ---
 
-## 15. Glossário
+## 15. E se não houvesse filtros? (experimento E10)
+
+### 15.1 A pergunta
+
+A seção 14 terminou com uma conclusão incômoda: no tamanho real, o que segura o kernel são as leituras fora da cache, e três dessas leituras por rodada vêm justamente dos **filtros** (F1, R1 e R2, com 9,6 MB cada, contra 1 MiB de cache).
+
+Lembre para que serve o filtro (seção 3): ele é o porteiro barato que evita uma ida cara até a tabela. Mas aqui o porteiro ficou tão caro quanto a ida: ler uma palavra de um filtro que não cabe na cache custa o mesmo que ler um escaninho da tabela.
+
+Então vale a pergunta: **e se a gente dispensar o porteiro e for direto à tabela?**
+
+### 15.2 O que foi construído
+
+Uma consulta **só com a tabela**: as mesmas quatro rodadas (/32, /24, /16, /8), a mesma chave (endereço, comprimento), a mesma tabela hash e a mesma função de busca. A única diferença é que nenhum filtro é testado.
+
+```text
+para L em 32, 24, 16, 8:
+    chave = (ip com os bits depois de L zerados, L)
+    se a tabela hash tem a chave:          ← sem perguntar aos filtros
+        devolve o next hop
+devolve NO_ROUTE
+```
+
+A resposta é sempre a mesma da versão com filtros, porque a palavra final já era da tabela.
+
+Isso **não é uma versão do ipBF**. É o que se chama de **ablação**: tirar uma peça para medir quanto ela vale. As versões v1 a v5 continuam testando os oito filtros (decisão D9). No código é uma marca (`IPBF_NOFILTER`) na mesma função `ipbf_lookup`. Os nomes nos resultados são `serial-table` (CPU, opção `--table-only`) e `v1-table` (GPU, opção `--gpu v1-table`).
+
+### 15.3 A conta antes de medir, e a correção da conta
+
+A aposta era: sem filtros, cada rodada custa **uma** leitura fora da cache, em vez de três ou quatro.
+
+Os contadores mostraram que a conta estava otimista. Uma busca que **não encontra** a chave não lê um escaninho só: ela anda pela fila de vizinhos até achar um vazio (seção 7.2), em média 2,5 escaninhos com a tabela pela metade. E, sem filtros, a maioria das buscas é desse tipo.
+
+Há um detalhe a favor: escaninhos vizinhos ficam colados na memória, e a placa busca a memória em blocos de 32 bytes (**setores**). Dois escaninhos lidos em seguida costumam vir no mesmo bloco. Contando blocos, e não escaninhos:
+
+| Por consulta | synthetic, com filtros | synthetic, só tabela | random, com filtros | random, só tabela |
+|---|---|---|---|---|
+| Rodadas executadas | 2,01 | 2,01 | 3,05 | 3,05 |
+| Buscas na tabela | 1,00 | 2,01 | 0,73 | 3,05 |
+| Escaninhos lidos | 1,49 | 4,02 | 0,86 | 6,75 |
+| Leituras fora da cache | **5,45** | **3,01** | **5,55** | **4,66** |
+
+A primeira linha é a conferência de que o experimento está certo: as duas consultas executam exatamente o mesmo número de rodadas (20.102.068 na `synthetic` e 30.479.940 na `random`), porque nas duas uma rodada só acontece se as anteriores não acharam nada.
+
+A última linha é a que importa. Sem filtros há menos leituras caras nas duas cargas, mas a economia é bem diferente: 45% na `synthetic` e 16% na `random`.
+
+### 15.4 O resultado
+
+![Tempo com e sem filtros no tamanho real](../results/plots/e10_tempo.png)
+
+Tudo medido na mesma sessão, com 10 milhões de consultas:
+
+| | synthetic | random |
+|---|---|---|
+| ipBF serial | 5.522 ms | 4.979 ms |
+| Serial só tabela | 1.390 ms | 2.314 ms |
+| Trie | 3.336 ms | 1.446 ms |
+| GPU v1 (com filtros) | 99,9 ms (kernel 75,8) | 90,3 ms (kernel 65,9) |
+| GPU só tabela | 65,0 ms (kernel 38,9) | 87,2 ms (kernel 64,8) |
+
+- **Na `synthetic` a aposta deu certo:** o kernel fica quase duas vezes mais rápido (75,8 → 38,9 ms).
+- **Na `random` não mudou quase nada:** 65,9 → 64,8 ms, menos de 2%.
+- **Na CPU os filtros custam muito mais do que economizam:** a versão serial sem filtros é 4 vezes mais rápida na `synthetic` e 2,2 vezes na `random`. Na `synthetic` ela passa até a trie.
+
+Por que a diferença entre as cargas? Na `synthetic` quase toda consulta acha a rota na segunda rodada. Com filtros, isso custa F1 na /32 e depois F1, R1, R2 e a tabela na /24. Sem filtros, são duas idas à tabela. Na `random` as consultas fazem três rodadas em média, quase todas sem achar nada, e aí o filtro tem seu melhor momento: um "não" do F1 custa uma leitura, enquanto uma busca fracassada na tabela custa uma leitura e meia.
+
+### 15.5 O cruzamento
+
+![Tempo do kernel com e sem filtros conforme o tamanho da tabela](../results/plots/e10s_tamanho.png)
+
+Repetindo com tabelas menores (como nas seções 13.6 e 14.3), aparece o quadro completo:
+
+- **Com a tabela pequena, os filtros ganham de longe:** 12,6 ms contra 52,4 ms. É o regime em que o filtro foi pensado: ele cabe na cache, um "não" custa quase nada, e a consulta acaba ali.
+- **As linhas só se encontram no tamanho real.** Na `synthetic` elas se cruzam e a versão sem filtros passa à frente; na `random` elas empatam.
+
+Esse é o resultado que resume o projeto inteiro: **o filtro de Bloom vale a pena enquanto cabe na cache.** Com 16 bits por item e 4,6 milhões de entradas, nesta placa, ele não cabe.
+
+A versão sem filtros fica surpreendentemente lenta com a tabela pequena, e o motivo provável é a divergência (seção 12.4): na fila de vizinhos da tabela, cada thread anda um número diferente de passos, e as threads de um warp se espalham. O kernel instrumentado mostra só 3 a 8 threads ativas de 32. Essa explicação não foi testada, e o número é frágil, como conta a próxima seção.
+
+### 15.6 Uma lição sobre medir
+
+Para contar os blocos de memória, o primeiro impulso foi pôr um contador dentro do kernel. Com ele, a média de threads ativas da versão sem filtros na `random` era de **24 de 32**. Tirando o contador de dentro do kernel, a mesma medida deu **3,2 de 32**. As consultas eram as mesmas e os outros contadores também.
+
+O contador mudava o que estava sendo medido: com aquele código a mais, o compilador organizava o laço de busca de outro jeito, e as threads do warp passavam a andar juntas. Por isso a contagem de blocos é feita só na CPU (o número de blocos lidos é uma propriedade das consultas, não de onde elas rodam).
+
+Duas coisas para guardar:
+
+1. **Um instrumento de medida pode alterar o que mede.** O kernel com contadores é outro programa. A tabela de divergência dele é uma indicação sobre o kernel cronometrado, não uma medida dele.
+2. **Uma hipótese se confere com um contador antes de se confiar nela.** "Uma leitura por rodada" virou "um bloco e meio por busca" assim que foi contado.
+
+### 15.7 O que isso muda, e o que não muda
+
+- O **ipBF fiel ao artigo** continua sendo o objeto do trabalho, e seus resultados (seção 14) não mudam.
+- O experimento responde a uma pergunta sobre ele: nesta placa, com esta tabela e estes parâmetros, **os filtros não se pagam**. Na melhor hipótese empatam (carga `random`), e na CPU perdem sempre.
+- Isso vale para filtros de 16 bits por item. A seção 13.5 já mostrava que filtros menores, que cabem na cache, mudam a conta.
+
+---
+
+## 16. Glossário
 
 | Termo | Significado |
 |---|---|
 | **ASN** | número que identifica uma organização na internet. Aqui faz o papel de next hop. |
+| **Ablação** | experimento em que se tira uma peça de um sistema para medir quanto ela contribui. |
 | **Bits por item (`c`)** | tamanho do filtro em bits dividido pelo número de chaves distintas. |
 | **Bloco (*block*)** | grupo de threads da GPU lançado junto. Na v1 tem 256 threads. |
 | **Bloom filter** | vetor de bits que responde "não, com certeza" ou "talvez". |
@@ -1238,7 +1336,7 @@ Uma observação sobre as medições: a própria GPU muda de ritmo entre sessõe
 
 ---
 
-## 16. Perguntas de revisão
+## 17. Perguntas de revisão
 
 Tente responder antes de abrir cada resposta.
 
@@ -1394,4 +1492,25 @@ Estão certas: elas tornam as contas mais baratas, e isso aparece quando as cont
 <details><summary>Resposta</summary>
 
 Porque cada pedaço paga um custo fixo de chamada do kernel e de início das cópias. Com muitos pedaços pequenos esse custo se multiplica, e não há ganho de sobreposição que compense, já que as cópias com memória fixada são uma parte pequena do total.
+</details>
+
+**23.** No experimento sem filtros, as duas consultas executam exatamente o mesmo número de rodadas. Por quê?
+
+<details><summary>Resposta</summary>
+
+Porque nas duas versões uma rodada só é executada se nenhuma rodada anterior encontrou a chave na tabela. Os filtros nunca fazem uma rodada ser pulada: eles só evitam a visita à tabela dentro da rodada.
+</details>
+
+**24.** Sem filtros, a carga `synthetic` ficou quase duas vezes mais rápida na GPU e a `random` não mudou. O que explica a diferença?
+
+<details><summary>Resposta</summary>
+
+O número de leituras fora da cache. Na `synthetic` ele cai de 5,45 para 3,01 por consulta (as consultas acham a rota na segunda rodada, e os filtros custavam quatro leituras para evitar uma busca). Na `random` cai só de 5,55 para 4,66: há muitas rodadas sem rota, em que um "não" do F1 custa uma leitura e uma busca fracassada na tabela custa uma e meia.
+</details>
+
+**25.** Com a tabela pequena, a versão com filtros é 4 vezes mais rápida que a sem filtros. Isso contradiz o resultado no tamanho real?
+
+<details><summary>Resposta</summary>
+
+Não: é o cruzamento. Quando o filtro cabe na cache, perguntar a ele é quase de graça e um "não" encerra a rodada. Quando não cabe, cada pergunta ao filtro é uma leitura cara, igual à da tabela. O filtro de Bloom vale a pena enquanto cabe na cache.
 </details>
